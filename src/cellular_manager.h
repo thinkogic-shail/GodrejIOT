@@ -11,4 +11,7 @@ void disconnect();
 // Resume the current runtime configuration after maintenance; no NVS reload.
 void resume();
 const char* status();
+int simStatus();
+int registrationStatus();
+int signal();
 }

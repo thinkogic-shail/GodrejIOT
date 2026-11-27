@@ -4,6 +4,9 @@
 
 namespace TimeSync {
 void begin();
+bool setTimezone(const String& value);
+String timezone();
+int offsetMinutes();
 void startWifiSync();
 bool isValid();
 bool setFromModem(int year, int month, int day, int hour, int minute,

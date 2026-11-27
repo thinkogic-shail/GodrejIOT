@@ -178,8 +178,7 @@ bool saveWiFi(const String& ssid, const String& pass) {
 }
 
 bool loadWiFi(String& outSsid, String& outPass) {
-  size_t ssidLen = prefs.getString("wifi_ssid", nullptr, 0);
-  if (ssidLen == 0) {
+  if (!prefs.isKey("wifi_ssid")) {
     outSsid = "";
     outPass = "";
     return false;
@@ -190,13 +189,17 @@ bool loadWiFi(String& outSsid, String& outPass) {
   return true;
 }
 
+bool saveTimezone(int minutes) {
+  return prefs.putInt("tz_minutes", minutes) == sizeof(int);
+}
+int loadTimezone() { return prefs.getInt("tz_minutes", 330); }
+
 bool saveNetworkMode(const String& mode) {
   return writeString("net_mode", mode);
 }
 
 bool loadNetworkMode(String& outMode) {
-  size_t modeLen = prefs.getString("net_mode", nullptr, 0);
-  if (modeLen == 0) {
+  if (!prefs.isKey("net_mode")) {
     outMode = "";
     return false;
   }
@@ -217,8 +220,7 @@ bool saveMqttSettings(const String& host, uint16_t port, const String& user, con
 }
 
 bool loadMqttSettings(String& outHost, uint16_t& outPort, String& outUser, String& outPass) {
-  size_t hostLen = prefs.getString("mqtt_host", nullptr, 0);
-  if (hostLen == 0) {
+  if (!prefs.isKey("mqtt_host")) {
     outHost = "";
     outPort = 0;
     outUser = "";

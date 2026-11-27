@@ -5,28 +5,64 @@ SET_NETWORK is unsupported: use SET_MODE and SET_WIFI/SET_SIM.
 Vending UART is fixed at RX13/TX14 and has no BLE configuration commands.
 
 Commands with no arguments:
-GET, READ_ALL, READ_COUNTER_ONCE, MAINTENANCE_ON, REBOOT, DISCONNECT, RESET.
+GET, READ_ALL, GET_TIME, GET_TIMEZONE, READ_COUNTER_ONCE, MAINTENANCE_ON, REBOOT, DISCONNECT, RESET.
 GET reads runtime status; READ_ALL reads saved settings.
 
 READ_ALL also includes runtime `diagnosticsEnabled` as a JSON boolean (true/false).
-It reflects DIAGNOSTICS_ON/OFF immediately and is false after every reboot.
-GET (the device-status response) includes `diagnosticsEnabled` and these numeric
-fields, all in milliseconds:
+It reflects DIAGNOSTICS_ON/OFF immediately and is true after every reboot.
 
-| Field | Meaning |
-| --- | --- |
-| MQTTPushInterval | Active status publish interval |
-| MQTTPushCounterInterval | Active counter publish interval |
-| MQTTStatisticsInterval | Stored statistics interval; not used yet |
-| ScreensaverInactiveTimeout | Stored screensaver timeout; not used yet |
-| diagnosticIntervalMs | Diagnostics publish interval, even when disabled |
-| counterPollIntervalMs | Runtime UART counter polling interval; equals MQTTPushCounterInterval |
-| statusPollIntervalMs | Independent UART machine-status polling interval; equals MQTTPushInterval |
+## Compact grouped GET status
 
-When machine provisioning exists, GET also includes `MachineStatusInterval` and
-`MachineReadCounterInterval` from saved machine info. These legacy values do not
-control MQTT publishing. Configuration intervals reflect the current RAM snapshot,
-restored from NVS at boot and updated when a valid configuration acknowledgement arrives.
+GET returns network, time, device, telemetry and machine groups. It contains no
+schemaVersion, repeated interval/configuration fields or legacy intervals.
+Android clients should use the paths in this example; READ_ALL, GET_TIME and
+GET_TIMEZONE retain their existing formats.
+
+```json
+{
+  "network": {
+    "activeMode": "WIFI",
+    "state": "paused_for_maintenance",
+    "connected": null,
+    "internetStatus": "not_checked_during_maintenance",
+    "mqttConnected": null,
+    "lastKnownInternetStatus": "available",
+    "lastCheckedAtUptimeMs": 17000
+  },
+  "time": {"synced": true, "timezone": "+05:30", "dateTime": "2026-11-27T20:53:38+05:30"},
+  "device": {"maintenanceMode": true, "provisioned": true},
+  "telemetry": {
+    "publishingState": "paused_for_maintenance",
+    "diagnostics": {"enabled": true, "intervalMs": 60000},
+    "counters": {"intervalMs": 60000},
+    "heartbeat": {"intervalMs": 20000}
+  },
+  "machine": {"MachineId": 1648, "MachineName": "IOT 123", "CompanyName": "Akasa Coworking, Delhi", "LocationName": "Sector-62 Gurugram"}
+}
+```
+
+MAINTENANCE_ON deliberately disconnects networking/MQTT. Connection flags
+are null while paused: current connectivity is not being checked. The last live
+internet observation is shown as lastKnownInternetStatus with its sample time
+in lastCheckedAtUptimeMs (milliseconds since boot), not as a current result.
+If no observation exists, the status is not_checked and its timestamp is null. Read GET without
+first entering maintenance to inspect live connectivity; DISCONNECT ends
+maintenance. `activeMode` indicates the selected runtime mode even while paused.
+In connected Wi-Fi mode, network.ipAddress is included. In SIM mode,
+network.cellular includes state, simState, registrationState and signalQuality
+(0-31; 99 unknown). SIM states and registration are readable text, not duplicate
+numeric codes. Cellular measurements are cached and may predate maintenance.
+
+Internet status is available when MQTT is connected, network_disconnected when
+no link is connected, not_checked_during_maintenance while paused, or not_verified when
+a link exists but MQTT does not. The last case cannot distinguish internet,
+broker and authentication failures. GET performs no separate internet probe.
+No connection or IP details are obtained through blocking network calls on GET.
+
+All intervals are milliseconds. Counters still require valid machine responses;
+heartbeat does not. Publishing state is active, waiting_for_mqtt or
+paused_for_maintenance. A null dateTime with synced false means the clock is not
+yet synchronized. Complete clock epoch/offset details remain in GET_TIME.
 
 Configuration syntax (literal pipe separators):
 ```
@@ -110,8 +146,8 @@ need to add SET_NETWORK, GET_SETTINGS, BYE or UART configuration commands.
 
 Send `DIAGNOSTICS_ON` or `DIAGNOSTICS_OFF` after subscribing to TX notifications.
 These commands do not require maintenance mode and change runtime state immediately.
-Acknowledgement includes `ok`, `msg`, and `intervalMs` (default 1000).
-Diagnostics default to disabled after reboot. Disconnect BLE to resume MQTT if
+Acknowledgement includes `ok`, `msg`, and `intervalMs` (default 60000).
+Diagnostics default to enabled after reboot. Disconnect BLE to resume MQTT if
 maintenance mode was enabled; diagnostics remain enabled across BLE disconnect.
 Subscribe to `godrej/diagnostics/<UniqueCode>` to receive the latest UART capture
 each interval. Publishing does not change UART polling frequency.
@@ -137,3 +173,104 @@ on godrej/sendinfo/<UniqueCode>. It saves a valid server response as usual.
 The BLE success means cleanup/restart was scheduled, not that server registration
 already completed. Existing server-response retry behavior is unchanged. A normal
 REBOOT preserves cached machine information and does not force this refresh.
+
+## Device clock and timezone
+
+- `GET_TIME` returns `ok`, `timeSynced`, `epoch` (UTC seconds), `dateTime`
+  (ISO date/time with signed offset), `timezone`, and `utcOffsetMinutes`.
+  Before network clock synchronization, `timeSynced` is false and `epoch` and
+  `dateTime` are null. No fabricated device date/time is returned.
+- `GET_TIMEZONE` returns `ok`, `timezone`, and `utcOffsetMinutes`.
+- `SET_TIMEZONE:+05:30` requires MAINTENANCE_ON. Accepts exactly a signed
+  `HH:MM` offset from -12:00 through +14:00, with minutes 00-59. The offset is
+  saved in NVS and applied immediately, without changing UTC clock time.
+  Default is +05:30. Offsets are fixed; automatic daylight saving is not supported.
+
+Example GET_TIME response:
+```json
+{"ok":true,"timezone":"+05:30","utcOffsetMinutes":330,"timeSynced":true,"epoch":1795732200,"dateTime":"2026-11-27T04:00:00+05:30"}
+```
+
+Wi-Fi SSID/password spaces are preserved exactly in SET_WIFI and UPDATE_ALL.
+SSID must contain 1-32 bytes; password can contain 0-64 bytes. An empty password
+supports an open access point. Use REBOOT after saving network settings; the
+existing disconnect/resume behavior continues using the previous runtime settings.
+Saved Wi-Fi, network mode, and MQTT values now load correctly after reboot.
+Compiled defaults apply only when the corresponding saved settings are absent.
+
+## Cellular diagnostics
+
+Use GET without MAINTENANCE_ON to inspect connectivity. In SIM mode,
+network.cellular.state identifies the modem stage or failure (for example,
+modem_not_responding, sim_missing_or_error, registering, registration_denied,
+attach_failed, data_activation_failed, connected or maintenance). simState and
+registrationState distinguish a ready/locked/missing SIM from home/roaming/
+searching/denied registration. signalQuality is CSQ RSSI (0-31; 99 unknown).
+These are cached snapshots refreshed by cellular attempts about every 15 seconds.
+Network connected confirms packet data; network.mqttConnected confirms the broker.
+Configure the operator APN with SET_SIM, select SET_MODE:SIM and REBOOT. A saved
+UniqueCode is required before MQTT starts.
+
+### Device acceptance checks
+
+1. Save different Wi-Fi credentials in maintenance, REBOOT, verify READ_ALL and
+   connection to that access point. Repeat after a power cycle and with a password
+   containing leading/trailing spaces. Check MQTT connection and server receipt.
+2. Save SIM mode and the operator APN, REBOOT, and use GET to observe SIM ready,
+   home/roaming registration, signal quality, data connected and MQTT connected.
+   Verify the server receives telemetry. Test absent SIM and PIN-locked SIM
+   separately; never repeatedly submit an incorrect PIN.
+3. Before clock synchronization, GET_TIME must return null time. After sync,
+   compare GET_TIME against UTC. Set +00:00, +05:30, -03:30, -12:00, +14:00;
+   verify local time changes while UTC epoch progresses normally. Reboot and
+   verify persistence. Reject +14:01, -12:01, +05:60 and malformed strings.
+4. Disconnect BLE after maintenance and verify networking resumes. Test Wi-Fi
+   and cellular independently, including connection recovery after signal loss.
+
+## Periodic MQTT heartbeat
+
+`godrej/sendstatus/<UniqueCode>` publishes the original fixed-value heartbeat
+once after MQTT connects, then at MQTTPushInterval (20000 ms for the reported
+configuration). The same payload builder handles initial and recurring messages,
+so there are no separate machine-status messages on this topic.
+
+Each heartbeat uses the saved MachineId and UniqueCode, current device timestamp
+in ISO 8601 `YYYY-MM-DDTHH:MM:SS` format (for example,
+`2026-11-27T20:29:42`), accepted by SQL Server DATETIME without locale-dependent
+day/month parsing, ErrorLevel "04", ErrorNo "01", ErrorName
+"BOOT_HEARTBEAT", RequestType "Status", ButtonNo "0", and empty employee/card/
+facility/issue fields. The historical BOOT_HEARTBEAT name is retained for payload
+compatibility even on recurring heartbeats. The timestamp is null until synchronized.
+It does not include MachineStatusValid, StatusSource or MACHINE_STATUS_UNAVAILABLE.
+Heartbeat publishing does not require a valid vending-machine UART response;
+the fixed 04/01 values are the requested heartbeat codes and do not assert machine health.
+Machine communication errors remain in diagnostics.
+
+Diagnostics are enabled on reboot and rate-limited to once per 60000 ms on
+`godrej/diagnostics/<UniqueCode>`; DIAGNOSTICS_OFF pauses them until enabled again
+or rebooted. The first available capture may publish immediately after connecting.
+Both heartbeat and diagnostics require MQTT and are paused by maintenance.
+Actual delivery depends on connectivity and broker availability.
+
+Heartbeat StatusDateTime retains the configured device local time. It has no UTC
+suffix or offset because the receiving stored procedure takes DATETIME, not
+DATETIMEOFFSET. Timezone remains available through BLE GET/GET_TIMEZONE.
+The ISO format applies to both initial and recurring heartbeats. When the clock
+is not synchronized, StatusDateTime remains JSON null; the consumer should bind
+it as SQL NULL rather than the text "null" or an empty string.
+
+## GET execution and timeout tracing
+
+GET is queued by the GATT write callback. Its grouped response is built on the
+notification worker (8192-byte stack), then fragmented through the existing
+session-scoped notification queue. Configuration/storage/clock/JSON work does
+not run on the NimBLE host callback. IP address is cached by the main task;
+GET performs no Wi-Fi or modem/socket calls. Disconnects discard old-session work.
+Command syntax and compact grouped response are retained by this execution change.
+
+Serial traces identify receipt/queueing, worker start, machine info/configuration,
+network snapshot, clock, serialized byte count/build duration/remaining stack,
+and first-notification size and send result. Trace a GET after READ_ALL on the
+same device; zero notifications with a missing later trace identifies the build
+stage that needs investigation. A successful build does not confirm device BLE
+latency; verify on hardware with the Android four-second command timeout.

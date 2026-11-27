@@ -24,6 +24,9 @@ namespace Storage {
   bool saveWiFi(const String& ssid, const String& pass);
   bool loadWiFi(String& outSsid, String& outPass);
 
+  bool saveTimezone(int minutes);
+  int loadTimezone();
+
   bool saveNetworkMode(const String& mode);
   bool loadNetworkMode(String& outMode);
 

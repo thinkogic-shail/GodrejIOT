@@ -105,32 +105,6 @@ static void publishCounterDiagnostic(const String& uniqueCode) {
   MqttManager::publishJson("godrej/diagnostics/" + uniqueCode, payload);
 }
 
-static void publishMachineStatus(const String& uniqueCode) {
-  const uint32_t now = millis();
-  if (now - g_lastStatusPublishAt < TelemetrySettings::statusIntervalMs.load()) return;
-  // Also bound retries and missing/invalid response checks to the interval.
-  g_lastStatusPublishAt = now;
-  uint32_t level, number;
-  if (!VendingSerial::latestMachineStatus(level, number)) return;
-  MachineInfo info;
-  const bool hasInfo = Storage::loadMachineInfo(info);
-  JsonDocument doc;
-  doc["MachineId"] = hasInfo ? info.MachineId : 0;
-  doc["UniqueCode"] = uniqueCode;
-  doc["ErrorLevel"] = String(level);
-  doc["ErrorNo"] = String(number);
-  doc["ErrorName"] = machineStatusMessage(level, number);
-  const String dateTime = TimeSync::format(TimeSync::now(), "%Y-%m-%d %I:%M %p");
-  if (dateTime.length()) doc["StatusDateTime"] = dateTime;
-  else doc["StatusDateTime"] = nullptr;
-  doc["RequestType"] = "Status";
-  for (const char* field : {"ButtonNo", "EmployeeCode", "EmployeeName", "CardNo", "FacilityCode", "IssueType"})
-    doc[field] = "";
-  String payload;
-  serializeJson(doc, payload);
-  MqttManager::publishJson("godrej/sendstatus/" + uniqueCode, payload);
-}
-
 static void publishLatestCounters(const String& uniqueCode) {
   CounterProtocol::Reading reading;
   uint32_t capturedAt;
@@ -225,7 +199,8 @@ static String buildInfoRequestJson() {
 }
 
 static bool tryGetDeviceDateTime(String& outDateTime) {
-  outDateTime = TimeSync::format(TimeSync::now(), "%d/%m/%Y, %H:%M:%S");
+  // ISO 8601 with T is unambiguous for SQL Server DATETIME parameters.
+  outDateTime = TimeSync::format(TimeSync::now(), "%Y-%m-%dT%H:%M:%S");
   return outDateTime.length() > 0;
 }
 
@@ -250,8 +225,8 @@ static String buildBootHeartbeatStatusJson() {
   String statusData = "{";
   statusData += "\"MachineId\":" + String(machineId);
   statusData += ",\"UniqueCode\":\"" + uniqueCode + "\"";
-  statusData += ",\"ErrorLevel\":\"0\"";
-  statusData += ",\"ErrorNo\":\"0\"";
+  statusData += ",\"ErrorLevel\":\"04\"";
+  statusData += ",\"ErrorNo\":\"01\"";
   statusData += ",\"ErrorName\":\"BOOT_HEARTBEAT\"";
   String statusTime = buildStatusDateTime();
   statusData += ",\"StatusDateTime\":";
@@ -269,7 +244,6 @@ static String buildBootHeartbeatStatusJson() {
 }
 
 void setup() {
-  TimeSync::begin();
   Serial.println();
   Serial.println("================================");
   Serial.println("SETUP STARTED");
@@ -278,6 +252,7 @@ void setup() {
   if (!Storage::begin()) {
     Serial.println("Storage initialization failed");
   }
+  TimeSync::begin();
   ConfigurationManager::begin();
   VendingSerial::begin();
 
@@ -330,6 +305,7 @@ void setup() {
   if (!Storage::loadNetworkMode(g_networkMode) || g_networkMode.length() == 0) {
     g_networkMode = DEFAULT_NETWORK_MODE;
   }
+  BLEManager::updateNetworkStatus(!isWifiMode(), false, false);
   Serial.print("NetworkMode: ");
   Serial.println(g_networkMode);
 
@@ -394,6 +370,7 @@ void loop() {
       MqttManager::disconnect();
       if (isWifiMode()) WiFiManager::disconnect();
       else CellularManager::disconnect();
+      BLEManager::updateNetworkStatus(!isWifiMode(), false, false);
       topicsSubscribed = false;
       infoRequestSent = false;
       bootHeartbeatSent = false;
@@ -414,6 +391,9 @@ void loop() {
   else CellularManager::ensureConnected();
   feedRecoveryWatchdog();
 
+  BLEManager::updateNetworkStatus(!isWifiMode(),
+      isWifiMode() ? WiFiManager::isConnected() : CellularManager::isConnected(),
+      MqttManager::isConnected());
   if (isWifiMode() ? WiFiManager::isConnected() : CellularManager::isConnected()) {
     if (!hasCurrentUniqueCode()) {
       if (!uniqueCodeMissingPrinted) {
@@ -429,6 +409,7 @@ void loop() {
 
     uniqueCodeMissingPrinted = false;
     MqttManager::ensureConnected();
+    BLEManager::updateNetworkStatus(!isWifiMode(), true, MqttManager::isConnected());
     feedRecoveryWatchdog();
 
     if (MqttManager::isConnected()) {
@@ -457,10 +438,10 @@ void loop() {
       feedRecoveryWatchdog();
       publishCounterDiagnostic(uniqueCode);
       feedRecoveryWatchdog();
-      publishMachineStatus(uniqueCode);
-      feedRecoveryWatchdog();
 
-      if (!bootHeartbeatSent) {
+      // The heartbeat reports IoT liveness, independently of vending UART.
+      if (!bootHeartbeatSent ||
+          millis() - g_lastStatusPublishAt >= TelemetrySettings::statusIntervalMs.load()) {
         String hb = buildBootHeartbeatStatusJson();
         bool ok = MqttManager::publishJson(topicSendStatus(uniqueCode), hb);
         feedRecoveryWatchdog();
@@ -471,7 +452,10 @@ void loop() {
         Serial.println(ok ? "1" : "0");
         Serial.println(hb);
 
-        bootHeartbeatSent = ok;
+        if (ok) {
+          bootHeartbeatSent = true;
+          g_lastStatusPublishAt = millis();
+        }
       }
 
       if (Storage::isProvisioned()) {
@@ -500,6 +484,9 @@ void loop() {
     topicsSubscribed = false;
   }
 
+  BLEManager::updateNetworkStatus(!isWifiMode(),
+      isWifiMode() ? WiFiManager::isConnected() : CellularManager::isConnected(),
+      MqttManager::isConnected());
   ButtonManager::loop();
   BLEManager::loop();
 

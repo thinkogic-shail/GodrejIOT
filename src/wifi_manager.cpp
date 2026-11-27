@@ -25,7 +25,7 @@ void begin(const char* ssid, const char* pass) {
   WiFi.persistent(false);
   // BLE + WiFi on ESP32 requires modem sleep support to stay enabled.
   WiFi.setSleep(true);
-  WiFi.disconnect(true, true);
+  WiFi.disconnect(false, true);
 }
 
 bool isConnected() {
@@ -84,7 +84,7 @@ void disconnect() {
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("WiFi disconnect: maintenance mode");
   }
-  WiFi.disconnect(true, true);
+  WiFi.disconnect(false, true);
   g_attemptInProgress = false;
   g_lastAttemptAt = 0;
   g_lastStatus = WL_IDLE_STATUS;

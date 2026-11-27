@@ -74,11 +74,27 @@ static bool started = false, initialized = false, connected = false;
 static bool pinAttempted = false;
 static uint32_t lastAttempt = 0, powerStarted = 0, lastTimeAttempt = 0;
 static bool attempted = false, timeAttempted = false;
+static std::atomic<int> simState{-1}, registrationState{-1}, signalQuality{99};
+
+static int readRegistration(const char* command) {
+  modem.sendAT("+", command, "?");
+  String response;
+  if (modem.waitResponse(2000L, response) != 1) return -1;
+  String prefix = String("+") + command + ":";
+  int pos = response.indexOf(prefix);
+  int mode = -1, state = -1;
+  if (pos >= 0 && sscanf(response.c_str() + pos + prefix.length(), " %d,%d", &mode, &state) == 2) return state;
+  return -1;
+}
+
 static std::atomic<const char*> currentStatus{"disabled"};
 
 Client& CellularManager::client() { return tcpClient; }
 bool CellularManager::isConnected() { return connected; }
 const char* CellularManager::status() { return currentStatus.load(); }
+int CellularManager::simStatus() { return simState.load(); }
+int CellularManager::registrationStatus() { return registrationState.load(); }
+int CellularManager::signal() { return signalQuality.load(); }
 
 void CellularManager::begin() {
   apn = SIM_APN; apnUser = SIM_APN_USER; apnPass = SIM_APN_PASS; simPin = SIM_PIN;
@@ -124,11 +140,18 @@ void CellularManager::ensureConnected() {
       }
       return;
     }
-    if (!modem.init()) { currentStatus = "modem_init_failed"; return; }
+    // TinyGSM init() fails when the SIM is absent, preventing SIM diagnostics.
+    // Initialize the UART/radio separately, then check SIM readiness below.
+    modem.sendAT("E0");
+    if (modem.waitResponse(2000L) != 1) { currentStatus = "modem_init_failed"; return; }
+    modem.sendAT("+IFC=0,0"); modem.waitResponse(1000L);
+    modem.sendAT("+CSCLK=0"); modem.waitResponse(1000L);
+    if (!modem.setPhoneFunctionality(1)) { currentStatus = "radio_enable_failed"; return; }
     initialized = true;
     modem.sendAT("+CTZU=1"); modem.waitResponse(1000L);
   }
   auto sim = modem.getSimStatus(1000);
+  simState = static_cast<int>(sim);
   if (sim != SIM_READY) {
     connected = false;
     currentStatus = sim == SIM_LOCKED ? "sim_locked" : "sim_missing_or_error";
@@ -145,9 +168,19 @@ void CellularManager::ensureConnected() {
     if (sim == SIM_ERROR && !modem.testAT(1000)) initialized = false;
     return;
   }
-  if (!modem.isNetworkConnected()) {
+  // LTE packet registration can succeed while circuit registration (CREG)
+  // remains unavailable on data-only networks.
+  int registration = readRegistration("CEREG");
+  bool registered = registration == 1 || registration == 5;
+  if (!registered) {
+    int fallback = readRegistration("CGREG");
+    if (fallback == 1 || fallback == 5) { registration = fallback; registered = true; }
+  }
+  registrationState = registration;
+  signalQuality = modem.getSignalQuality();
+  if (!registered) {
     connected = false;
-    currentStatus = "registering";
+    currentStatus = registration == 3 ? "registration_denied" : "registering";
     if (!modem.testAT(1000)) initialized = false;
     return;
   }
@@ -171,6 +204,8 @@ void CellularManager::ensureConnected() {
     if (modem.waitResponse(15000L) != 1) { currentStatus = "data_activation_failed"; return; }
     modem.sendAT("+CIPRXGET=1");
     if (modem.waitResponse(2000L) != 1) { currentStatus = "receive_mode_failed"; return; }
+    modem.sendAT("+CDNSCFG=\"8.8.8.8\",\"8.8.4.4\"");
+    if (modem.waitResponse(2000L) != 1) { currentStatus = "dns_configuration_failed"; return; }
     connected = modem.isGprsConnected();
     if (!connected) { currentStatus = "data_not_ready"; return; }
     currentStatus = "connected";

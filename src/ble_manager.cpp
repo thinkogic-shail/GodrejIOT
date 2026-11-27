@@ -6,6 +6,7 @@
 #include "counter_protocol.h"
 #include "cellular_manager.h"
 #include "time_sync.h"
+#include "wifi_manager.h"
 #include "telemetry_settings.h"
 #include "configuration_manager.h"
 #include <atomic>
@@ -18,6 +19,12 @@
 #include <NimBLEDevice.h>
 #include "esp_system.h"
 #include "esp_bt.h"
+
+static std::atomic<bool> g_runtimeSim{false}, g_networkConnected{false}, g_mqttConnected{false};
+static std::atomic<uint32_t> g_networkCheckedAt{0};
+static std::atomic<int> g_lastInternetState{0}; // unknown, disconnected, unverified, available
+static portMUX_TYPE g_networkSnapshotLock = portMUX_INITIALIZER_UNLOCKED;
+static char g_ipAddress[16] = {};
 
 static NimBLECharacteristic* g_tx = nullptr;
 static NimBLECharacteristic* g_counterResult = nullptr;
@@ -42,10 +49,14 @@ static std::atomic<bool> g_maintenanceMode{false};
 static constexpr uint16_t INVALID_CONN_HANDLE = 0xFFFF;
 static std::atomic<uint16_t> g_connHandle{INVALID_CONN_HANDLE};
 static std::atomic<uint32_t> g_sessionGeneration{0};
+static String buildStatusJson();
+static void enqueueNotification(const String& msg, bool buildStatus);
+
 struct PendingNotification {
   String text;
   uint16_t handle;
   uint32_t generation;
+  bool buildStatus;
 };
 static QueueHandle_t g_notificationQueue = nullptr;
 static std::atomic<bool> g_reconnectRestartPending{false};
@@ -62,6 +73,16 @@ static void notificationTask(void*) {
           g_connHandle.load() == message->handle &&
           g_sessionGeneration.load() == message->generation;
     };
+    if (!currentSession()) { delete message; continue; }
+    if (message->buildStatus) {
+      const uint32_t startedAt = millis();
+      Serial.println("BLE GET: worker building response");
+      message->text = buildStatusJson();
+      Serial.printf("BLE GET: serialized bytes=%u buildMs=%lu stackFree=%u\n",
+          static_cast<unsigned>(message->text.length()),
+          static_cast<unsigned long>(millis() - startedAt),
+          static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+    }
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(message->text.c_str());
     size_t offset = 0;
     while (offset < message->text.length() && currentSession()) {
@@ -73,6 +94,10 @@ static void notificationTask(void*) {
       for (int retry = 0; retry < 3 && currentSession(); ++retry) {
         if (tx->notify(bytes + offset, length, message->handle)) { sent = true; break; }
         vTaskDelay(pdMS_TO_TICKS(20));
+      }
+      if (message->buildStatus && offset == 0) {
+        Serial.printf("BLE GET: first notification bytes=%u sent=%s\n",
+            static_cast<unsigned>(length), sent ? "true" : "false");
       }
       if (!sent) {
         // A failed fragment leaves an incomplete JSON frame. End the link so
@@ -121,36 +146,74 @@ static void loadMqttOrDefault(String& host, uint16_t& port, String& user, String
 
 static String buildStatusJson() {
   MachineInfo info;
-  bool hasInfo = Storage::loadMachineInfo(info);
+  const bool hasInfo = Storage::loadMachineInfo(info);
+  Serial.println("BLE GET: machine info loaded; reading configuration");
   const auto configuration = ConfigurationManager::get();
-
-  String json = "{";
-  json += "\"cellularStatus\":\"" + String(CellularManager::status()) + "\",";
-  json += "\"timeSynced\":" + String(TimeSync::isValid() ? "true" : "false") + ",";
-  json += "\"provisioned\":";
-  json += (Storage::isProvisioned() ? "true" : "false");
-  json += ",\"maintenanceMode\":";
-  json += (g_maintenanceMode ? "true" : "false");
-  json += ",\"hasMachineInfo\":";
-  json += (hasInfo ? "true" : "false");
-  json += ",\"diagnosticsEnabled\":" + String(TelemetrySettings::diagnosticsEnabled.load() ? "true" : "false");
-  json += ",\"MQTTPushInterval\":" + String(configuration.MQTTPushInterval);
-  json += ",\"MQTTPushCounterInterval\":" + String(configuration.MQTTPushCounterInterval);
-  json += ",\"MQTTStatisticsInterval\":" + String(configuration.MQTTStatisticsInterval);
-  json += ",\"ScreensaverInactiveTimeout\":" + String(configuration.ScreensaverInactiveTimeout);
-  json += ",\"diagnosticIntervalMs\":" + String(TelemetrySettings::diagnosticIntervalMs.load());
-  json += ",\"counterPollIntervalMs\":" + String(configuration.MQTTPushCounterInterval);
-  json += ",\"statusPollIntervalMs\":" + String(configuration.MQTTPushInterval);
-  if (hasInfo) {
-    json += ",\"MachineId\":" + String(info.MachineId);
-    json += ",\"MachineName\":\"" + info.MachineName + "\"";
-    json += ",\"CompanyName\":\"" + info.CompanyName + "\"";
-    json += ",\"LocationName\":\"" + info.LocationName + "\"";
-    json += ",\"VideoURL\":\"" + info.VideoURL + "\"";
-    json += ",\"MachineStatusInterval\":" + String(info.MachineStatusInterval);
-    json += ",\"MachineReadCounterInterval\":" + String(info.MachineReadCounterInterval);
+  const bool maintenance = g_maintenanceMode.load();
+  const bool simMode = g_runtimeSim.load();
+  const bool networkConnected = g_networkConnected.load() && !maintenance;
+  const bool mqttConnected = g_mqttConnected.load() && networkConnected;
+  JsonDocument doc;
+  JsonObject network = doc["network"].to<JsonObject>();
+  network["activeMode"] = simMode ? "SIM" : "WIFI";
+  network["state"] = maintenance ? "paused_for_maintenance" : networkConnected ? "connected" : "connecting";
+  if (maintenance) network["connected"] = nullptr;
+  else network["connected"] = networkConnected;
+  // A broker connection verifies reachability; failure alone is inconclusive.
+  network["internetStatus"] = maintenance ? "not_checked_during_maintenance" : mqttConnected ? "available" : networkConnected ? "not_verified" : "network_disconnected";
+  if (maintenance) {
+    network["mqttConnected"] = nullptr;
+    const int lastState = g_lastInternetState.load();
+    network["lastKnownInternetStatus"] = lastState == 3 ? "available" : lastState == 2 ? "not_verified" : lastState == 1 ? "network_disconnected" : "not_checked";
+    if (lastState) network["lastCheckedAtUptimeMs"] = g_networkCheckedAt.load();
+    else network["lastCheckedAtUptimeMs"] = nullptr;
+  } else {
+    network["mqttConnected"] = mqttConnected;
   }
-  json += "}";
+  Serial.println("BLE GET: configuration loaded; reading network snapshot");
+  if (!simMode) {
+    char ipAddress[sizeof(g_ipAddress)];
+    portENTER_CRITICAL(&g_networkSnapshotLock);
+    memcpy(ipAddress, g_ipAddress, sizeof(ipAddress));
+    portEXIT_CRITICAL(&g_networkSnapshotLock);
+    if (networkConnected) network["ipAddress"] = ipAddress;
+  } else {
+    JsonObject cellular = network["cellular"].to<JsonObject>();
+    cellular["state"] = CellularManager::status();
+    const int sim = CellularManager::simStatus();
+    const int registration = CellularManager::registrationStatus();
+    cellular["simState"] = sim == 1 ? "ready" : sim == 2 ? "pin_locked" : sim == 3 ? "anti_theft_locked" : sim == 0 ? "missing_or_error" : "not_checked";
+    cellular["registrationState"] = registration == 1 ? "registered_home" : registration == 5 ? "registered_roaming" : registration == 2 ? "searching" : registration == 3 ? "denied" : registration == 0 ? "not_registered" : "unknown";
+    cellular["signalQuality"] = CellularManager::signal();
+  }
+  Serial.println("BLE GET: network ready; reading clock");
+  JsonObject clock = doc["time"].to<JsonObject>();
+  const time_t epoch = TimeSync::now();
+  clock["synced"] = epoch != 0;
+  clock["timezone"] = TimeSync::timezone();
+  if (epoch) {
+    clock["dateTime"] = TimeSync::format(epoch, "%Y-%m-%dT%H:%M:%S") + TimeSync::timezone();
+  } else {
+    clock["dateTime"] = nullptr;
+  }
+  JsonObject device = doc["device"].to<JsonObject>();
+  device["maintenanceMode"] = maintenance;
+  device["provisioned"] = Storage::isProvisioned();
+  JsonObject telemetry = doc["telemetry"].to<JsonObject>();
+  telemetry["publishingState"] = maintenance ? "paused_for_maintenance" : mqttConnected ? "active" : "waiting_for_mqtt";
+  telemetry["diagnostics"]["enabled"] = TelemetrySettings::diagnosticsEnabled.load();
+  telemetry["diagnostics"]["intervalMs"] = TelemetrySettings::diagnosticIntervalMs.load();
+  telemetry["counters"]["intervalMs"] = configuration.MQTTPushCounterInterval;
+  telemetry["heartbeat"]["intervalMs"] = configuration.MQTTPushInterval;
+  if (hasInfo) {
+    JsonObject machine = doc["machine"].to<JsonObject>();
+    machine["MachineId"] = info.MachineId;
+    machine["MachineName"] = info.MachineName;
+    machine["CompanyName"] = info.CompanyName;
+    machine["LocationName"] = info.LocationName;
+  }
+  String json;
+  serializeJson(doc, json);
   return json;
 }
 
@@ -238,8 +301,8 @@ static bool saveModeValue(const String& mode) {
 }
 
 static bool saveWiFiValue(const String& ssid, const String& pass) {
-  if (ssid.length() == 0) {
-    BLEManager::notifyText("{\"ok\":false,\"msg\":\"SSID empty\"}");
+  if (ssid.length() == 0 || ssid.length() > 32 || pass.length() > 64) {
+    BLEManager::notifyText("{\"ok\":false,\"msg\":\"SSID/password length invalid\"}");
     return false;
   }
 
@@ -341,8 +404,6 @@ static void handleSetWiFi(const String& cmd) {
 
   String ssid = cmd.substring(colon + 1, pipe);
   String pass = cmd.substring(pipe + 1);
-  ssid.trim();
-  pass.trim();
 
   Serial.print("BLE SET_WIFI SSID: ");
   Serial.println(ssid);
@@ -427,8 +488,6 @@ static void handleUpdateAll(const String& cmd) {
 
   uniqueCode.trim();
   modeText.trim();
-  wifiSsid.trim();
-  wifiPass.trim();
   mqttHost.trim();
   mqttPortText.trim();
   mqttUser.trim();
@@ -551,7 +610,8 @@ class RxCB : public NimBLECharacteristicCallbacks {
     if (connInfo.getConnHandle() != g_connHandle.load()) return;
     std::string value = c->getValue();
     String cmd = String(value.c_str());
-    cmd.trim();
+    // Preserve credential spaces; strip only transport newlines.
+    while (cmd.endsWith("\r") || cmd.endsWith("\n")) cmd.remove(cmd.length() - 1);
     // Do not mutate settings or enter maintenance before acknowledgements can
     // be received. Android must finish enabling TX notifications first.
     if (cmd.isEmpty() || !g_notificationsEnabled.load()) return;
@@ -580,10 +640,41 @@ class RxCB : public NimBLECharacteristicCallbacks {
     }
 
     Serial.print("BLE RX: ");
-    Serial.println(cmd);
+    Serial.println(cmd.substring(0, cmd.indexOf(':') >= 0 ? cmd.indexOf(':') : cmd.length()));
+
+    if (cmd.equalsIgnoreCase("GET_TIME") || cmd.equalsIgnoreCase("GET_TIMEZONE")) {
+      JsonDocument reply;
+      reply["ok"] = true;
+      reply["timezone"] = TimeSync::timezone();
+      reply["utcOffsetMinutes"] = TimeSync::offsetMinutes();
+      if (cmd.equalsIgnoreCase("GET_TIME")) {
+        const time_t epoch = TimeSync::now();
+        reply["timeSynced"] = epoch != 0;
+        if (epoch) {
+          reply["epoch"] = static_cast<int64_t>(epoch);
+          reply["dateTime"] = TimeSync::format(epoch, "%Y-%m-%dT%H:%M:%S") + TimeSync::timezone();
+        } else {
+          reply["epoch"] = nullptr;
+          reply["dateTime"] = nullptr;
+        }
+      }
+      String payload;
+      serializeJson(reply, payload);
+      BLEManager::notifyText(payload);
+      return;
+    }
+    if (cmd.startsWith("SET_TIMEZONE:")) {
+      if (!ensureMaintenanceMode("SET_TIMEZONE")) return;
+      const bool ok = TimeSync::setTimezone(cmd.substring(13));
+      BLEManager::notifyText(ok
+          ? "{\"ok\":true,\"msg\":\"Timezone saved and applied\"}"
+          : "{\"ok\":false,\"msg\":\"Use signed HH:MM offset (-12:00 to +14:00); save must succeed\"}");
+      return;
+    }
 
     if (cmd.equalsIgnoreCase("GET")) {
-      BLEManager::notifyText(buildStatusJson());
+      Serial.println("BLE GET: received; queueing response build");
+      enqueueNotification("", true);
       return;
     }
 
@@ -680,6 +771,24 @@ class RxCB : public NimBLECharacteristicCallbacks {
 
 namespace BLEManager {
 
+void updateNetworkStatus(bool simMode, bool networkConnected, bool mqttConnected) {
+  // This runs on the main task; GET never calls into Wi-Fi/esp-netif.
+  const String ip = !simMode && networkConnected ? WiFiManager::ipString() : String();
+  portENTER_CRITICAL(&g_networkSnapshotLock);
+  strncpy(g_ipAddress, ip.c_str(), sizeof(g_ipAddress) - 1);
+  g_ipAddress[sizeof(g_ipAddress) - 1] = '\0';
+  portEXIT_CRITICAL(&g_networkSnapshotLock);
+  g_runtimeSim = simMode;
+  g_networkConnected = networkConnected;
+  g_mqttConnected = mqttConnected;
+  // Keep the last live observation when maintenance deliberately tears down
+  // networking. A paused sample is not evidence of an internet outage.
+  if (!g_maintenanceMode.load()) {
+    g_lastInternetState = mqttConnected && networkConnected ? 3 : networkConnected ? 2 : 1;
+    g_networkCheckedAt = millis();
+  }
+}
+
 void begin(const String& deviceName) {
   Serial.println("BLE init: releasing classic BT memory");
   esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
@@ -710,7 +819,7 @@ void begin(const String& deviceName) {
   g_tx->setCallbacks(new TxCB());
   g_notificationQueue = xQueueCreate(8, sizeof(PendingNotification*));
   if (!g_notificationQueue ||
-      xTaskCreate(notificationTask, "ble_notify", 4096, nullptr, 1, nullptr) != pdPASS) {
+      xTaskCreate(notificationTask, "ble_notify", 8192, nullptr, 1, nullptr) != pdPASS) {
     if (g_notificationQueue) vQueueDelete(g_notificationQueue);
     g_notificationQueue = nullptr;
     return;
@@ -817,16 +926,21 @@ bool isMaintenanceMode() {
   return g_maintenanceMode;
 }
 
-void notifyText(const String& msg) {
+static void enqueueNotificationImpl(const String& msg, bool buildStatus) {
   if (!g_tx || !g_notificationQueue || !g_bleEnabled.load() ||
       !g_connected.load() || !g_notificationsEnabled.load()) return;
   auto* message = new (std::nothrow) PendingNotification{
-      msg, g_connHandle.load(), g_sessionGeneration.load()};
+      msg, g_connHandle.load(), g_sessionGeneration.load(), buildStatus};
   if (!message || xQueueSend(g_notificationQueue, &message, 0) != pdTRUE) {
     delete message;
+    if (buildStatus) Serial.println("BLE GET: queue failed; disconnecting");
     // Force a clean retry if a full response cannot be queued.
     if (g_server && g_connected.load()) g_server->disconnect(g_connHandle.load());
   }
+}
+
+void notifyText(const String& msg) {
+  enqueueNotificationImpl(msg, false);
 }
 
 void release() {
@@ -839,3 +953,8 @@ void release() {
 }
 
 } // namespace
+
+// Queue status requests without storage, Wi-Fi or JSON work on the NimBLE host task.
+static void enqueueNotification(const String& msg, bool buildStatus) {
+  BLEManager::enqueueNotificationImpl(msg, buildStatus);
+}
