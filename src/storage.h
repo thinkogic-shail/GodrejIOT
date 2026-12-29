@@ -3,6 +3,12 @@
 #include "machine_info.h"
 
 namespace Storage {
+  String deviceProfile();
+  bool saveDeviceProfile(const String& value);
+  bool lcdAutoRinse();
+  bool saveLcdAutoRinse(bool enabled);
+  uint32_t lcdPollInterval();
+  bool saveLcdPollInterval(uint32_t value);
   bool begin(const char* ns = "godrej");
 
   bool saveUniqueCode(const String& uniqueCode);

@@ -17,6 +17,16 @@
 #error "UART0 RX/TX is reserved for the vending machine; serial debug logging must stay disabled."
 #endif
 
+// Device defaults apply only when the corresponding setting is absent in NVS.
+// Saved BLE settings override these defaults; reboot after changing configuration.
+// Supported profiles: "godrej_lcd" and "godrej_counters".
+static constexpr const char* DEFAULT_DEVICE_PROFILE = "godrej_lcd";
+// Enabled for our test machine. Disable for machines that must not auto-rinse.
+static constexpr bool DEFAULT_LCD_AUTO_RINSE = true;
+static constexpr uint32_t DEFAULT_LCD_POLL_INTERVAL_MS = 1000;
+static_assert(DEFAULT_LCD_POLL_INTERVAL_MS >= 100 && DEFAULT_LCD_POLL_INTERVAL_MS <= 3600000,
+              "LCD polling interval must be between 100 and 3600000 ms");
+
 // Dedicated vending UART defaults: yellow -> GPIO13 RX, green -> GPIO14 TX.
 // Black stays on GND; machine-end wiring is unchanged. Pins are fixed.
 static constexpr int VENDING_RX_PIN = 13;

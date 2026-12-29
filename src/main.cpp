@@ -5,6 +5,7 @@
 #include <ArduinoJson.h>
 
 #include "config.h"
+#include "lcd_flow.h"
 #include "wifi_manager.h"
 #include "mqtt_manager.h"
 #include "storage.h"
@@ -254,7 +255,12 @@ void setup() {
   }
   TimeSync::begin();
   ConfigurationManager::begin();
+#if COUNTER_SERIAL_DIAGNOSTICS || MACHINE_STATUS_PROBE
   VendingSerial::begin();
+#else
+  LcdFlow::begin();
+  if (!LcdFlow::active()) VendingSerial::begin();
+#endif
 
   // TEMP: Uncomment for one boot when you want to clear NVS and continue startup.
   // IMPORTANT: Comment it again after use, otherwise every boot will erase NVS.
@@ -354,7 +360,12 @@ void setup() {
 
 void loop() {
   feedRecoveryWatchdog();
-  VendingSerial::setPollingEnabled(!BLEManager::isMaintenanceMode());
+  if (LcdFlow::active()) {
+    LcdFlow::loop(BLEManager::isMaintenanceMode());
+    if (BLEManager::isMaintenanceMode() || !MqttManager::isConnected() ||
+        !(isWifiMode() ? WiFiManager::isConnected() : CellularManager::isConnected()))
+      LcdFlow::publish(false);
+  } else VendingSerial::setPollingEnabled(!BLEManager::isMaintenanceMode());
 #if COUNTER_SERIAL_DIAGNOSTICS
   ButtonManager::loop();
   BLEManager::loop();
@@ -428,20 +439,21 @@ void loop() {
         // connection. An already pending read may complete after reconnect.
         g_lastPublishedCounterSequence = VendingSerial::readingSequence();
         g_counterPublishAttempted = false;
-        VendingSerial::requestCounterRead();
+        if (!LcdFlow::active()) VendingSerial::requestCounterRead();
       }
 
       ConfigurationManager::requestIfNeeded(uniqueCode);
       MqttManager::loop();
       feedRecoveryWatchdog();
-      publishLatestCounters(uniqueCode);
+      if (LcdFlow::active()) LcdFlow::publish(true);
+      else publishLatestCounters(uniqueCode);
       feedRecoveryWatchdog();
-      publishCounterDiagnostic(uniqueCode);
+      if (!LcdFlow::active()) publishCounterDiagnostic(uniqueCode);
       feedRecoveryWatchdog();
 
       // The heartbeat reports IoT liveness, independently of vending UART.
-      if (!bootHeartbeatSent ||
-          millis() - g_lastStatusPublishAt >= TelemetrySettings::statusIntervalMs.load()) {
+      if (!LcdFlow::active() && (!bootHeartbeatSent ||
+          millis() - g_lastStatusPublishAt >= TelemetrySettings::statusIntervalMs.load())) {
         String hb = buildBootHeartbeatStatusJson();
         bool ok = MqttManager::publishJson(topicSendStatus(uniqueCode), hb);
         feedRecoveryWatchdog();

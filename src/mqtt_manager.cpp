@@ -1,4 +1,5 @@
 #include "mqtt_manager.h"
+#include "lcd_flow.h"
 #include "config.h"
 #include "machine_info.h"
 #include "storage.h"
@@ -39,6 +40,7 @@ static void onMessage(char* topic, byte* payload, unsigned int len) {
       Serial.println("Configuration rejected or save failed; previous settings retained");
     }
   } else if (topicStr == g_getInfoTopic) {
+    if (LcdFlow::acknowledge(msg)) return;
     Serial.println("Matched getinfo for this device");
     if (MachineInfoStore::parseAndStore(msg)) {
       Serial.println("Machine info stored in memory");

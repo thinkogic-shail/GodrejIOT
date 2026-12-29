@@ -1,5 +1,10 @@
 # Android BLE command contract
 
+The production default is now `godrej_lcd`. See [LCD consumption](lcd-consumption.md)
+for `SET_DEVICE_PROFILE`, `SET_LCD_AUTO_RINSE`, `SET_LCD_POLL_INTERVAL`, queue state,
+and LCD-specific behavior. Counter/heartbeat sections below describe
+`godrej_counters`; LCD mode disables those reads/publications.
+
 Removed duplicate aliases GET_SETTINGS and BYE. Use READ_ALL and DISCONNECT.
 SET_NETWORK is unsupported: use SET_MODE and SET_WIFI/SET_SIM.
 Vending UART is fixed at RX13/TX14 and has no BLE configuration commands.

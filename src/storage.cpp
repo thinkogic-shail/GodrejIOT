@@ -45,6 +45,17 @@ bool begin(const char* ns) {
   return true;
 }
 
+String deviceProfile() { return prefs.getString("profile", DEFAULT_DEVICE_PROFILE); }
+bool saveDeviceProfile(const String& value) {
+  return (value == "godrej_lcd" || value == "godrej_counters") && writeString("profile", value);
+}
+bool lcdAutoRinse() { return prefs.getBool("lcd_rinse", DEFAULT_LCD_AUTO_RINSE); }
+bool saveLcdAutoRinse(bool enabled) { return prefs.putBool("lcd_rinse", enabled) == 1; }
+uint32_t lcdPollInterval() { return prefs.getUInt("lcd_poll", DEFAULT_LCD_POLL_INTERVAL_MS); }
+bool saveLcdPollInterval(uint32_t value) {
+  return value >= 100 && value <= 3600000 && prefs.putUInt("lcd_poll", value) == sizeof(uint32_t);
+}
+
 bool saveUniqueCode(const String& uniqueCode) {
   return writeString("unique", uniqueCode);
 }

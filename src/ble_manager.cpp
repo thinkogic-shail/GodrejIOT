@@ -1,4 +1,5 @@
 #include "ble_manager.h"
+#include "lcd_flow.h"
 #include "config.h"
 #include "storage.h"
 #include "machine_info.h"
@@ -201,10 +202,19 @@ static String buildStatusJson() {
   device["provisioned"] = Storage::isProvisioned();
   JsonObject telemetry = doc["telemetry"].to<JsonObject>();
   telemetry["publishingState"] = maintenance ? "paused_for_maintenance" : mqttConnected ? "active" : "waiting_for_mqtt";
-  telemetry["diagnostics"]["enabled"] = TelemetrySettings::diagnosticsEnabled.load();
-  telemetry["diagnostics"]["intervalMs"] = TelemetrySettings::diagnosticIntervalMs.load();
-  telemetry["counters"]["intervalMs"] = configuration.MQTTPushCounterInterval;
-  telemetry["heartbeat"]["intervalMs"] = configuration.MQTTPushInterval;
+  if (LcdFlow::active()) {
+    device["deviceProfile"] = "godrej_lcd";
+    JsonDocument lcd; deserializeJson(lcd, LcdFlow::statusJson());
+    telemetry["lcd"] = lcd.as<JsonObject>();
+    telemetry["counters"]["enabled"] = false;
+    telemetry["heartbeat"]["enabled"] = false;
+    telemetry["diagnostics"]["enabled"] = false;
+  } else {
+    telemetry["diagnostics"]["enabled"] = TelemetrySettings::diagnosticsEnabled.load();
+    telemetry["diagnostics"]["intervalMs"] = TelemetrySettings::diagnosticIntervalMs.load();
+    telemetry["counters"]["intervalMs"] = configuration.MQTTPushCounterInterval;
+    telemetry["heartbeat"]["intervalMs"] = configuration.MQTTPushInterval;
+  }
   if (hasInfo) {
     JsonObject machine = doc["machine"].to<JsonObject>();
     machine["MachineId"] = info.MachineId;
@@ -247,6 +257,11 @@ static String buildSettingsJson() {
   json += ",\"simCredentialsConfigured\":" + String(user.length() ? "true" : "false");
   json += ",\"simPinConfigured\":" + String(pin.length() ? "true" : "false");
   json += ",\"diagnosticsEnabled\":" + String(TelemetrySettings::diagnosticsEnabled.load() ? "true" : "false");
+  json += ",\"deviceProfile\":\"" + Storage::deviceProfile() + "\"";
+  json += ",\"activeDeviceProfile\":\"" + String(LcdFlow::active() ? "godrej_lcd" : "godrej_counters") + "\"";
+  json += ",\"lcdAutoRinse\":" + String(Storage::lcdAutoRinse() ? "true" : "false");
+  json += ",\"lcdPollIntervalMs\":" + String(Storage::lcdPollInterval());
+  if (LcdFlow::active()) json += ",\"lcd\":" + LcdFlow::statusJson();
   const time_t epoch = TimeSync::now();
   json += ",\"timezone\":\"" + TimeSync::timezone() + "\"";
   json += ",\"utcOffsetMinutes\":" + String(TimeSync::offsetMinutes());
@@ -641,7 +656,30 @@ class RxCB : public NimBLECharacteristicCallbacks {
       return;
     }
 
+    if (cmd.startsWith("SET_DEVICE_PROFILE:") || cmd.startsWith("SET_LCD_AUTO_RINSE:") ||
+        cmd.startsWith("SET_LCD_POLL_INTERVAL:")) {
+      if (!ensureMaintenanceMode("LCD configuration")) return;
+      const int separator = cmd.indexOf(':');
+      const String value = cmd.substring(separator + 1);
+      bool ok = false;
+      if (cmd.startsWith("SET_DEVICE_PROFILE:")) ok = Storage::saveDeviceProfile(value);
+      else if (cmd.startsWith("SET_LCD_AUTO_RINSE:")) {
+        if (value == "0" || value == "1") ok = Storage::saveLcdAutoRinse(value == "1");
+      } else {
+        bool digits = !value.isEmpty() && value.length() <= 7;
+        for (size_t i = 0; i < value.length(); ++i) digits &= isDigit(value[i]);
+        if (digits) ok = Storage::saveLcdPollInterval(value.toInt());
+      }
+      BLEManager::notifyText(ok
+          ? "{\"ok\":true,\"msg\":\"Saved; reboot to apply\"}"
+          : "{\"ok\":false,\"msg\":\"Invalid value or storage failure\"}");
+      return;
+    }
     if (cmd.equalsIgnoreCase("READ_COUNTER_ONCE")) {
+      if (LcdFlow::active()) {
+        BLEManager::notifyText("{\"ok\":false,\"msg\":\"Counter reads disabled in LCD profile\"}");
+        return;
+      }
       bool queued = VendingSerial::requestCounterRead();
       BLEManager::notifyText(queued
           ? "{\"ok\":true,\"msg\":\"Counter read queued\"}"
@@ -699,6 +737,7 @@ class RxCB : public NimBLECharacteristicCallbacks {
     if (cmd.equalsIgnoreCase("MAINTENANCE_ON")) {
       g_maintenanceMode = true;
       VendingSerial::setPollingEnabled(false);
+      if (LcdFlow::active()) LcdFlow::loop(true);
       Serial.println("BLE maintenance mode: ON");
       BLEManager::notifyText("{\"ok\":true,\"msg\":\"Maintenance mode enabled\"}");
       return;
