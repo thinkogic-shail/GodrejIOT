@@ -247,6 +247,16 @@ static String buildSettingsJson() {
   json += ",\"simCredentialsConfigured\":" + String(user.length() ? "true" : "false");
   json += ",\"simPinConfigured\":" + String(pin.length() ? "true" : "false");
   json += ",\"diagnosticsEnabled\":" + String(TelemetrySettings::diagnosticsEnabled.load() ? "true" : "false");
+  const time_t epoch = TimeSync::now();
+  json += ",\"timezone\":\"" + TimeSync::timezone() + "\"";
+  json += ",\"utcOffsetMinutes\":" + String(TimeSync::offsetMinutes());
+  json += ",\"timeSynced\":" + String(epoch ? "true" : "false");
+  if (epoch) {
+    json += ",\"epoch\":" + String(static_cast<unsigned long>(epoch));
+    json += ",\"dateTime\":\"" + TimeSync::format(epoch, "%Y-%m-%dT%H:%M:%S") + TimeSync::timezone() + "\"";
+  } else {
+    json += ",\"epoch\":null,\"dateTime\":null";
+  }
   json += "}";
   return json;
 }

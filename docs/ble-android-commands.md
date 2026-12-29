@@ -10,6 +10,12 @@ GET reads runtime status; READ_ALL reads saved settings.
 
 READ_ALL also includes runtime `diagnosticsEnabled` as a JSON boolean (true/false).
 It reflects DIAGNOSTICS_ON/OFF immediately and is true after every reboot.
+READ_ALL also includes top-level `timezone`, `utcOffsetMinutes`, `timeSynced`,
+`epoch` (UTC seconds), and `dateTime` (ISO date/time with signed offset), using
+the same field names and types as GET_TIME. Before clock synchronization,
+`timeSynced` is false and `epoch` and `dateTime` are null. These clock fields
+are live values and remain readable during maintenance; no reboot is needed
+after SET_TIMEZONE to see the updated timezone in READ_ALL.
 
 ## Compact grouped GET status
 
@@ -48,6 +54,11 @@ in lastCheckedAtUptimeMs (milliseconds since boot), not as a current result.
 If no observation exists, the status is not_checked and its timestamp is null. Read GET without
 first entering maintenance to inspect live connectivity; DISCONNECT ends
 maintenance. `activeMode` indicates the selected runtime mode even while paused.
+For the mobile app, connect and enable TX notifications, then send GET before
+MAINTENANCE_ON when opening live network diagnostics. Enter maintenance only
+for configuration or maintenance operations. An app that sends MAINTENANCE_ON
+on every connection can display paused/cached diagnostics only; disconnect and
+reconnect without that command to observe connection retries.
 In connected Wi-Fi mode, network.ipAddress is included. In SIM mode,
 network.cellular includes state, simState, registrationState and signalQuality
 (0-31; 99 unknown). SIM states and registration are readable text, not duplicate

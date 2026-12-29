@@ -19,15 +19,15 @@
 
 // Dedicated vending UART defaults: yellow -> GPIO13 RX, green -> GPIO14 TX.
 // Black stays on GND; machine-end wiring is unchanged. Pins are fixed.
-static constexpr int VENDING_RX_PIN = 3; //13
-static constexpr int VENDING_TX_PIN = 1; //14
+static constexpr int VENDING_RX_PIN = 13;
+static constexpr int VENDING_TX_PIN = 14;
 static constexpr uint32_t VENDING_BAUD_RATE = 9600;
 static constexpr size_t VENDING_RX_BUFFER_SIZE = 1024;
 
-// Bharat Pi legacy 4G/A7672S: modem UART2 (not the vending UART0).
+// Edgehax Bharat Pi 4G/A7672S: modem UART2 (not the vending UART0).
 static constexpr int MODEM_RX_PIN = 16;
 static constexpr int MODEM_TX_PIN = 17;
-static constexpr int MODEM_POWER_KEY_PIN = 32;
+static constexpr int MODEM_POWER_KEY_PIN = 26;
 static constexpr uint32_t MODEM_BAUD_RATE = 115200;
 // Blank APN preserves the modem/carrier PDP profile. Override via BLE if needed.
 static const char* SIM_APN = "";

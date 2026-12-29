@@ -2,7 +2,7 @@
 
 ## Implemented behavior
 
-The existing WIFI/SIM mode selects the MQTT transport at boot. WIFI continues using WiFiClient. SIM uses the A7672S on UART2, RX GPIO16 / TX GPIO17 at 115200 8N1. Vending UART now defaults to dedicated UART1 RX GPIO13 / TX GPIO14; saved BLE pin overrides take precedence. Modem PWRKEY defaults to GPIO32 for the legacy Bharat Pi board; confirm this board revision before hardware testing. New Edgehax revisions use GPIO26. Change MODEM_POWER_KEY_PIN in config.h only if the board revision requires it.
+The existing WIFI/SIM mode selects the MQTT transport at boot. WIFI continues using WiFiClient. SIM uses the A7672S on UART2, RX GPIO16 / TX GPIO17 at 115200 8N1. Modem PWRKEY defaults to GPIO26 for the connected Edgehax Bharat Pi board. Legacy Bharat Pi revisions use GPIO32; confirm the board revision before changing MODEM_POWER_KEY_PIN in config.h.
 
 Manufacturer reference: https://github.com/edgehax/4G-LTE-MODULE-SIMCOM-A7672S-ESP32/blob/main/4G-LTE-MODULE-SIMCOM-A7672S-ESP32.ino
 AT reference: https://edgehax.com/wp-content/uploads/2023/12/A7672S_Series_AT_Command_Manual_V1.09.pdf
