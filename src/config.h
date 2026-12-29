@@ -24,6 +24,11 @@ static constexpr const char* DEFAULT_DEVICE_PROFILE = "godrej_lcd";
 // Enabled for our test machine. Disable for machines that must not auto-rinse.
 static constexpr bool DEFAULT_LCD_AUTO_RINSE = true;
 static constexpr uint32_t DEFAULT_LCD_POLL_INTERVAL_MS = 1000;
+// Admission limit for the persistent filesystem queue. Lowering it never evicts
+// records already stored; new records are refused while the queue is full.
+static constexpr size_t MAX_CONSUMPTION_RECORDS = 2000;
+static_assert(MAX_CONSUMPTION_RECORDS > 0 && MAX_CONSUMPTION_RECORDS <= 10000,
+              "Consumption queue capacity must be between 1 and 10000");
 static_assert(DEFAULT_LCD_POLL_INTERVAL_MS >= 100 && DEFAULT_LCD_POLL_INTERVAL_MS <= 3600000,
               "LCD polling interval must be between 100 and 3600000 ms");
 

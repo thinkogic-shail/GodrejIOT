@@ -66,14 +66,45 @@ Set `DEFAULT_LCD_AUTO_RINSE=false` for builds intended for other machines.
 
 ## Persistence and timestamps
 
-The local MachineStatus queue is a JSON blob in the NVS namespace
-`machine_status`. Each update is committed before progressing to the next state.
-It holds up to **32 unacknowledged records**, including pending events. Existing
-records are never evicted to make space. Full storage refuses new cycles and
-reports `queueFull`; storage errors stop the LCD collector/publisher and report
-`storageHealthy=false`. Capacity therefore needs verification against the expected
-offline duration. Polling cannot recover entire drink cycles that happen between
-observations, while paused, powered off, or after the queue is full.
+The local MachineStatus queue is a versioned binary journal at
+`/godrej-consumption.log` on LittleFS in the
+existing 1.375 MiB filesystem partition. The partition layout is unchanged. Its
+default admission limit is **2000 unacknowledged records**, including pending
+events; change `MAX_CONSUMPTION_RECORDS` in `src/config.h` and rebuild to adjust it.
+Lowering the limit preserves all existing records and blocks new ones until the
+count falls below the new limit. Physical free space remains a separate limit;
+raising the constant does not create more flash storage.
+
+There are no repeated JSON field names in ordinary queued events. Numeric fields
+use fixed little-endian positions; variable strings use explicit lengths rather
+than comma separators, so commas/quotes in identity fields need no CSV escaping.
+Each frame has a version, operation type, stable local ID, length and checksum.
+A typical compacted record with a nine-character UniqueCode occupies 73 bytes
+(24-byte frame header + 40 fixed bytes + identity). Two thousand such records
+occupy about 146 KB in a compacted journal, excluding filesystem metadata and the
+frozen in-flight payload. A small RAM index uses approximately 32 KB at 2000
+records; full records are read individually, not all loaded into RAM.
+
+Each state transition appends and flushes a frame, then verifies it before
+continuing. Acknowledgements append deletion tombstones. Compaction copies only
+live records to a temporary snapshot, verifies it and atomically renames it over
+the old journal. It reserves room for both files plus a 128 KiB filesystem margin.
+An incomplete final append is recovered from its valid prefix on startup;
+complete checksum-invalid frames are preserved and stop processing for inspection.
+The mount code formats only an entirely erased partition, never an unreadable
+populated partition. Do not use filesystem upload/format/Erase All while queued
+events must be preserved.
+
+Existing NVS JSON queues are migrated automatically using stable IDs so interrupted
+migration can resume without duplication. The old blob is removed only after
+all records and the migration-complete marker have been saved. Do not downgrade
+to the older NVS-only firmware after migration: it cannot read the filesystem queue.
+
+Existing records are never evicted to make space. Full storage refuses new cycles
+and reports `queueFull`; storage errors stop the LCD collector/publisher and report
+`storageHealthy=false`. `journalBytes` reports the append-log size, including obsolete
+frames awaiting compaction. Polling cannot recover entire drink cycles that happen
+between observations, while paused, powered off, or after the queue is full.
 
 On reboot, unfinished records become ready. Processing is suppressed until a
 valid non-processing display is seen, preventing the recovered cycle from being
@@ -89,9 +120,10 @@ timestamped records can still publish. There is currently no manual timestamp
 repair command. Uptime-based recovery assumes synchronization within one millis
 wrap (about 49 days).
 
-Queued records survive profile changes and connection/provisioning resets. The
-separate queue namespace also survives the BLE settings factory reset; an erase-all
-or factory firmware image erases it. Previously identified events are not silently
+Queued records survive profile changes, application updates, connection/provisioning
+resets and the BLE settings factory reset. Erase All or a filesystem upload/format
+erases the queue. Use the application-only firmware update to also retain identity
+and network settings; no filesystem upload is required for this upgrade. Previously identified events are not silently
 reattributed if UniqueCode changes: restore the original identity to deliver them.
 
 ## MQTT delivery
@@ -103,8 +135,10 @@ internet probe: an established broker connection confirms reachability.
 Payload fields are `MachineId`, `UniqueCode`, `ErrorLevel="0"`, `ErrorNo="1"`,
 `ErrorName="Employee Beverage Info"`, `StatusDateTime`, `RequestType="Status"`,
 `ButtonNo`, and blank `EmployeeCode`, `EmployeeName`, `CardNo`, `FacilityCode`,
-`IssueType`. The full payload is persisted before its first send; retries and
-reboots reuse that exact payload, including the timestamp.
+`IssueType`. The full JSON wire payload is frozen in the selected record before
+its first send; retries and reboots reuse that exact payload, including the
+timestamp. Other unsent records remain compact binary data until selected.
+JSON remains the MQTT format without being the general queue format.
 
 On `godrej/getinfo/<UniqueCode>`, a Status acknowledgement with string
 `ErrorCode="00"` deletes the in-flight record, including the server's
@@ -133,3 +167,16 @@ Enjoy Drink followed by Ready, invalid checksum/echo/timeout, offline collection
 successful/error/duplicate acknowledgements, retry timing, power cuts during each
 queue transition, unsynchronized-clock recovery, maintenance, queue full/storage
 failure, both rinse settings, and switching back to the counter profile.
+
+`test/consumption_queue_test.cpp` exercises the production portable journal against
+an injected filesystem: 2000 records, draining/compaction, lower configured limits,
+exact frozen payload/timestamp round trips, every byte boundary of interrupted
+create/update/delete frames, compaction/rename failures, corruption preservation,
+resumable ID-based import and persistent reboot suppression. Compile with C++11:
+
+```
+c++ -std=c++11 test/consumption_queue_test.cpp src/consumption_queue.cpp -o queue_test
+```
+
+Run the resulting executable. These tests exercise actual queue code, but mocked
+storage cannot replace physical ESP32 power-cut testing or flash-wear validation.

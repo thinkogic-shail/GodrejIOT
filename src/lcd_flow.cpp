@@ -4,6 +4,7 @@
 #include "time_sync.h"
 #include "mqtt_manager.h"
 #include "config.h"
+#include "consumption_files.h"
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <mutex>
@@ -16,31 +17,54 @@ namespace {
 std::recursive_mutex stateMutex;
 std::atomic<bool> paused{false};
 HardwareSerial uart(1);
-Preferences db;
-JsonDocument records;
+Consumption::LittleFiles files;
+Consumption::Queue queue;
+std::vector<uint64_t> currentBootUnknown;
 bool enabled = false, healthy = false, waiting = false, overflow = false;
-bool suppressProcessing = false, rinsing = false, rinseLatched = false, hasRinsed = false;
+bool rinsing = false, rinseLatched = false, hasRinsed = false;
 bool sent = false, attempted = false, wasConnected = false;
 uint32_t pollMs = 1000, lastPoll = 0, sentAt = 0, retryMs = 10000, lastRinse = 0;
+uint64_t pending = 0, inFlight = 0, boot = 0;
 String raw;
-int pending = -1, inFlight = -1;
-constexpr size_t CAPACITY = 32;
 
-bool persist() {
-  if (records.overflowed()) return false;
-  String json;
-  serializeJson(records, json);
-  if (json.length() != measureJson(records)) return false;
-  // NVS strings have a one-page size limit; blobs span pages atomically.
-  return db.putBytes("records", json.c_str(), json.length()) == json.length();
-}
-void commit(const String& before) {
-  if (!persist()) {
-    deserializeJson(records, before);
-    healthy = false; // Stop rather than silently lose or delete records.
+bool migrateLegacyQueue() {
+  Preferences legacy;
+  if (!legacy.begin("machine_status", false)) return false;
+  if (!legacy.getBool("fs_migrated", false)) {
+    if (legacy.isKey("records")) {
+      size_t length = legacy.getBytesLength("records");
+      if (!length || length > 24000) return false;
+      std::vector<char> saved(length + 1, 0);
+      if (legacy.getBytes("records", saved.data(), length) != length) return false;
+      JsonDocument old;
+      if (deserializeJson(old, saved.data()) || !old.is<JsonArray>() || old.size() > 32) return false;
+      for (size_t i = 0; i < old.size(); ++i) {
+        // Stable IDs make migration resumable after a power cut. No native LCD
+        // collection starts until the migration marker is durably committed.
+        if (queue.contains(i + 1)) continue;
+        JsonObject source = old[i];
+        Consumption::Record event;
+        event.id = i + 1;
+        event.epoch = source["epoch"].as<int64_t>();
+        event.uptime = source["uptime"].as<uint32_t>();
+        event.machineId = source["MachineId"].as<int>();
+        event.button = source["ButtonNo"].as<String>().toInt();
+        event.ready = source["PushState"].as<int>() == 1;
+        event.uniqueCode = source["UniqueCode"].as<String>().c_str();
+        if (source["payload"].is<const char*>()) event.payload = source["payload"].as<const char*>();
+        if (!queue.put(event)) return false;
+        files.service();
+      }
+    }
+    if (legacy.getBool("suppress", false) && !queue.setSuppressed(true)) return false;
+    if (legacy.putBool("fs_migrated", true) != 1) return false;
   }
+  // Only discard the legacy blob after every record and the migration marker
+  // have been persisted. Failed cleanup is harmless and retried next boot.
+  if (legacy.isKey("records")) legacy.remove("records");
+  if (legacy.isKey("suppress")) legacy.remove("suppress");
+  return true;
 }
-String snapshot() { String s; serializeJson(records, s); return s; }
 String command(const char* body) {
   char suffix[8];
   snprintf(suffix, sizeof(suffix), "%X\r", LcdPolicy::commandChecksum(body));
@@ -70,17 +94,14 @@ void receive(const String& frame) {
   String text;
   if (!lcdText(frame, text)) return;
   const bool processing = text.indexOf("PROCESSING") >= 0;
-  if (!processing && suppressProcessing) {
-    if (db.putBool("suppress", false) != 1) { healthy = false; return; }
-    suppressProcessing = false;
-  }
-  const auto action = LcdPolicy::transition(true, processing, pending >= 0, suppressProcessing);
+  if (!processing && queue.suppressed() && !queue.setSuppressed(false)) { healthy = false; return; }
+  const auto action = LcdPolicy::transition(true, processing, pending != 0, queue.suppressed());
   if (action == LcdPolicy::Action::Complete) {
-    String before = snapshot();
-    records[pending]["PushState"] = 1;
-    commit(before);
-    if (!healthy) return;
-    pending = -1;
+    Consumption::Record event;
+    if (!queue.get(pending, event)) { healthy = false; return; }
+    event.ready = true;
+    if (!queue.put(event)) { healthy = false; return; }
+    pending = 0;
   }
   if (action == LcdPolicy::Action::Start) {
     int flavour = text.indexOf("FLAVOUR "); int prefix = 8;
@@ -92,21 +113,20 @@ void receive(const String& frame) {
       while (finish < static_cast<int>(text.length()) && isDigit(text[finish])) ++finish;
       int button = text.substring(start, finish).toInt();
       if (button > 0 && (finish == static_cast<int>(text.length()) || text[finish] == ' ' || text[finish] == ',')) {
-        if (records.size() >= CAPACITY) {
-          overflow = true; suppressProcessing = true;
-          if (db.putBool("suppress", true) != 1) healthy = false;
+        if (queue.full()) {
+          overflow = true;
+          if (!queue.setSuppressed(true)) healthy = false;
           return;
         }
-        String before = snapshot();
-        JsonObject event = records.as<JsonArray>().add<JsonObject>();
+        Consumption::Record event;
         MachineInfo info; Storage::loadMachineInfo(info);
         String unique; Storage::loadUniqueCode(unique);
-        event["MachineId"] = info.MachineId; event["UniqueCode"] = unique;
-        event["ButtonNo"] = String(button); event["PushState"] = 0;
-        event["epoch"] = static_cast<int64_t>(TimeSync::now());
-        event["uptime"] = millis(); event["recoverable"] = true;
-        commit(before);
-        if (healthy) pending = records.size() - 1;
+        event.machineId = info.MachineId; event.uniqueCode = unique.c_str();
+        event.button = button; event.epoch = TimeSync::now();
+        event.uptime = millis(); event.boot = boot;
+        if (!queue.create(event)) { healthy = false; return; }
+        pending = event.id;
+        if (!event.epoch) currentBootUnknown.push_back(event.id);
       }
     }
   }
@@ -125,25 +145,25 @@ void begin() {
   enabled = Storage::deviceProfile() != "godrej_counters";
   if (!enabled) return;
   rinsing = Storage::lcdAutoRinse(); pollMs = Storage::lcdPollInterval();
-  healthy = db.begin("machine_status", false);
+  boot = (uint64_t(esp_random()) << 32) | esp_random();
+  if (!boot) boot = 1;
+  healthy = Consumption::mountQueueFilesystem();
   if (!healthy) return;
-  const size_t length = db.isKey("records") ? db.getBytesLength("records") : 0;
-  if ((db.isKey("records") && !length) || length > 24000) { healthy = false; return; }
-  std::vector<char> saved(length + 1, 0);
-  if (length && db.getBytes("records", saved.data(), length) != length) { healthy = false; return; }
-  if (deserializeJson(records, length ? saved.data() : "[]") || !records.is<JsonArray>() || records.size() > CAPACITY) {
-    healthy = false; return; // Preserve unreadable storage for inspection.
-  }
-  suppressProcessing = db.getBool("suppress", false);
-  for (JsonObject event : records.as<JsonArray>()) {
-    if (event["PushState"].as<int>() == 0) {
-      if (db.putBool("suppress", true) != 1) { healthy = false; return; }
-      event["PushState"] = 1; suppressProcessing = true;
+  // Keep room for the old journal and its compacted replacement simultaneously.
+  size_t total = LittleFS.totalBytes();
+  if (total <= 128 * 1024) { healthy = false; return; }
+  healthy = queue.begin(files, MAX_CONSUMPTION_RECORDS, (total - 128 * 1024) / 2);
+  if (!healthy || !migrateLegacyQueue()) { healthy = false; return; }
+  for (uint64_t id : queue.ids()) {
+    Consumption::Record event;
+    if (!queue.get(id, event)) { healthy = false; return; }
+    if (!event.ready) {
+      if (!queue.setSuppressed(true)) { healthy = false; return; }
+      event.ready = true;
+      if (!queue.put(event)) { healthy = false; return; }
     }
-    // Unknown timestamps from a previous boot cannot be recovered honestly.
-    event["recoverable"] = false;
+    files.service();
   }
-  healthy = persist();
   uart.setRxBufferSize(1024);
   uart.begin(VENDING_BAUD_RATE, SERIAL_8N1, VENDING_RX_PIN, VENDING_TX_PIN);
   if (xTaskCreatePinnedToCore([](void*) {
@@ -159,19 +179,21 @@ static void tick() {
   const bool maintenance = paused.load();
   if (!enabled || !healthy) return;
   const uint32_t now = millis();
-  bool needsTime = false;
-  for (JsonObject event : records.as<JsonArray>())
-    needsTime |= !event["epoch"].as<int64_t>() && event["recoverable"].as<bool>();
-  if (needsTime && TimeSync::now()) {
-    bool changed = false; String before = snapshot();
-    for (JsonObject event : records.as<JsonArray>()) {
-      if (!event["epoch"].as<int64_t>() && event["recoverable"].as<bool>()) {
-        event["epoch"] = static_cast<int64_t>(TimeSync::now()) - (now - event["uptime"].as<uint32_t>()) / 1000;
-        changed = true;
+  const time_t epoch = TimeSync::now();
+  if (epoch && !currentBootUnknown.empty()) {
+    // Bound recovery work per tick so a large offline backlog cannot block
+    // main-loop liveness, UART polling or BLE behind the queue mutex.
+    for (unsigned count = 0; count < 4 && !currentBootUnknown.empty(); ++count) {
+      const uint64_t id = currentBootUnknown.back();
+      Consumption::Record event;
+      if (!queue.get(id, event)) { healthy = false; return; }
+      if (!event.epoch && event.boot == boot) {
+        event.epoch = static_cast<int64_t>(epoch) - (now - event.uptime) / 1000;
+        if (!queue.put(event)) { healthy = false; return; }
       }
+      currentBootUnknown.pop_back();
+      files.service();
     }
-    if (changed) commit(before);
-    if (!healthy) return;
   }
   if (maintenance) { waiting = false; raw = ""; return; }
   if (waiting) {
@@ -197,38 +219,33 @@ static void tick() {
 void publish(bool connected) {
   std::unique_lock<std::recursive_mutex> lock(stateMutex);
   if (!enabled || !healthy) return;
-  if (!connected) { wasConnected = false; sent = false; attempted = false; inFlight = -1; retryMs = 10000; return; }
-  if (!wasConnected) { sent = false; attempted = false; inFlight = -1; retryMs = 10000; wasConnected = true; }
+  if (!connected) { wasConnected = false; sent = false; attempted = false; inFlight = 0; retryMs = 10000; return; }
+  if (!wasConnected) { sent = false; attempted = false; inFlight = 0; retryMs = 10000; wasConnected = true; }
   if (!TimeSync::now()) return;
-  if (!sent) {
-    inFlight = -1;
-    for (size_t i = 0; i < records.size(); ++i) {
-      if (records[i]["PushState"].as<int>() == 1 && records[i]["epoch"].as<int64_t>()) {
-        inFlight = i; break;
-      }
-    }
-  }
-  if (inFlight < 0) return;
-  JsonObject event = records[inFlight];
-  if (attempted && millis() - sentAt < retryMs) return;
-  if (!event["payload"].is<const char*>()) {
+  if (!sent) inFlight = queue.firstReady();
+  if (!inFlight || (attempted && millis() - sentAt < retryMs)) return;
+  Consumption::Record event;
+  if (!queue.get(inFlight, event)) { healthy = false; return; }
+  if (event.payload.empty()) {
     MachineInfo info; if (!Storage::loadMachineInfo(info)) return;
     String unique; if (!Storage::loadUniqueCode(unique)) return;
-    String identity = event["UniqueCode"].as<String>();
-    if (!identity.isEmpty() && identity != unique) return; // Never reattribute queued events.
+    if (!event.uniqueCode.empty() && event.uniqueCode != unique.c_str()) return;
+    if (event.machineId <= 0) event.machineId = info.MachineId;
+    event.uniqueCode = unique.c_str();
     JsonDocument payload;
-    payload["MachineId"] = event["MachineId"].as<int>() > 0 ? event["MachineId"].as<int>() : info.MachineId;
+    payload["MachineId"] = event.machineId;
     payload["UniqueCode"] = unique; payload["ErrorLevel"] = "0"; payload["ErrorNo"] = "1";
     payload["ErrorName"] = "Employee Beverage Info"; payload["RequestType"] = "Status";
-    payload["StatusDateTime"] = TimeSync::format(event["epoch"].as<int64_t>(), "%Y-%m-%d %I:%M:%S %p");
-    payload["ButtonNo"] = event["ButtonNo"].as<String>();
+    payload["StatusDateTime"] = TimeSync::format(event.epoch, "%Y-%m-%d %I:%M:%S %p");
+    payload["ButtonNo"] = String(event.button);
     for (const char* key : {"EmployeeCode", "EmployeeName", "CardNo", "FacilityCode", "IssueType"}) payload[key] = "";
     String body; serializeJson(payload, body);
-    String before = snapshot(); event["payload"] = body; event["UniqueCode"] = unique; commit(before);
-    if (!healthy) return;
+    if (payload.overflowed() || body.length() != measureJson(payload)) { healthy = false; return; }
+    event.payload = body.c_str();
+    if (!queue.put(event)) { healthy = false; return; }
   }
-  String topic = "godrej/sendstatus/" + records[inFlight]["UniqueCode"].as<String>();
-  String body = records[inFlight]["payload"].as<String>();
+  String topic = "godrej/sendstatus/" + String(event.uniqueCode.c_str());
+  String body(event.payload.c_str());
   lock.unlock(); // A slow socket must not hold up the UART worker.
   const bool published = MqttManager::publishJson(topic, body);
   lock.lock();
@@ -243,24 +260,20 @@ bool acknowledge(const String& json) {
   JsonDocument doc; if (deserializeJson(doc, json)) return false;
   JsonVariantConst ack = doc.is<JsonArray>() ? doc[0].as<JsonVariantConst>() : doc.as<JsonVariantConst>();
   if (ack["RequestType"].as<String>() != "Status") return false;
-  if (healthy && sent && inFlight >= 0 && ack["ErrorCode"].as<String>() == "00") {
-    String before = snapshot(); records.as<JsonArray>().remove(inFlight); commit(before);
-    if (healthy) {
-      if (pending > inFlight) --pending;
-      sent = false; attempted = false; inFlight = -1; retryMs = 10000; overflow = false;
-    }
+  if (healthy && sent && inFlight && ack["ErrorCode"].as<String>() == "00") {
+    if (!queue.erase(inFlight)) { healthy = false; return true; }
+    sent = false; attempted = false; inFlight = 0; retryMs = 10000; overflow = false;
   }
   return true;
 }
 String statusJson() {
   std::lock_guard<std::recursive_mutex> lock(stateMutex);
   JsonDocument doc;
-  doc["storageHealthy"] = healthy; doc["queuedRecords"] = records.size();
-  doc["queueFull"] = overflow || records.size() >= CAPACITY; doc["capacity"] = CAPACITY;
+  doc["storageHealthy"] = healthy; doc["queuedRecords"] = queue.size();
+  doc["queueFull"] = overflow || queue.full(); doc["capacity"] = MAX_CONSUMPTION_RECORDS;
   doc["awaitingAcknowledgement"] = sent;
-  size_t blocked = 0;
-  for (JsonObject event : records.as<JsonArray>()) if (!event["epoch"].as<int64_t>()) ++blocked;
-  doc["timestampBlockedRecords"] = blocked;
+  doc["timestampBlockedRecords"] = queue.blocked();
+  doc["journalBytes"] = queue.bytes();
   doc["autoRinse"] = rinsing; doc["pollIntervalMs"] = pollMs;
   String json; serializeJson(doc, json); return json;
 }
