@@ -26,7 +26,8 @@ Disconnecting without reboot keeps the running profile/settings unchanged.
 `lcdPollIntervalMs`, plus top-level `readyToPushCount`. Android reboots after saving
 and reads settings after reconnecting; no duplicate active values or reboot flags
 are returned. The detailed `lcd` object is not included in `READ_ALL`. `GET` includes
-LCD queue status and reports counters, heartbeat and diagnostics disabled in LCD mode.
+LCD queue status; counters and UART diagnostics are disabled in LCD mode.
+Heartbeat is enabled at the counter-profile interval, pausing for consumption delivery.
 `READ_COUNTER_ONCE` is rejected in the LCD profile.
 
 ## UART collection
@@ -34,8 +35,9 @@ LCD queue status and reports counters, heartbeat and diagnostics disabled in LCD
 A dedicated task uses UART1 RX13/TX14, 9600 baud 8N1. It sends
 `*1,R,r,1,1,71\r`: XOR every byte through the final comma, add decimal 90,
 append the hexadecimal result and carriage return, as in the existing protocol.
-There are no counter or machine-status requests and no MQTT heartbeat in this
-profile. Wi-Fi/SIM, registration and server configuration exchanges remain shared.
+There are no counter or machine-status requests in this profile. MQTT heartbeat
+uses the counter-profile interval and pauses while consumption awaits acknowledgement.
+Wi-Fi/SIM, registration and server configuration exchanges remain shared.
 
 Responses must start with `*1R,2,`, contain two LCD text fields, have a valid
 checksum, and terminate with CR/LF. Spaces and case are retained for checksum
@@ -57,7 +59,11 @@ sends `*1,D,w,1,100,5E\r`. A continuously displayed prompt cannot retrigger it;
 a different valid display rearms the latch, and five minutes must pass between
 attempts. Reads pause three seconds after a rinse attempt. A UART write is not
 confirmation of physical rinse completion. Latch/cooldown reset on reboot.
-This setting does not alter the original counter profile's rinse policy.
+The same saved switch also enables/disables automatic rinse in `godrej_counters`,
+where the trigger remains validated machine status level 1/code 24. The legacy
+`SET_LCD_AUTO_RINSE` / `lcdAutoRinse` names are kept for Android compatibility.
+Reboot after saving. The counter polling, parsing, publishing, latching and
+cooldown behavior is otherwise unchanged.
 
 Code defaults are `DEFAULT_DEVICE_PROFILE`, `DEFAULT_LCD_AUTO_RINSE`, and
 `DEFAULT_LCD_POLL_INTERVAL_MS` in `src/config.h`. Saved NVS values take precedence,
@@ -136,13 +142,13 @@ internet probe: an established broker connection confirms reachability.
 Payload fields are `MachineId`, `UniqueCode`, `ErrorLevel="0"`, `ErrorNo="1"`,
 `ErrorName="Employee Beverage Info"`, `StatusDateTime`, `RequestType="Status"`,
 `ButtonNo`, and blank `EmployeeCode`, `EmployeeName`, `CardNo`, `FacilityCode`,
-`IssueType`. The full JSON wire payload is frozen in the selected record before
+`IssueType` and a stable per-record `RequestId`. The full JSON wire payload is frozen in the selected record before
 its first send; retries and reboots reuse that exact payload, including the
 timestamp. Other unsent records remain compact binary data until selected.
 JSON remains the MQTT format without being the general queue format.
 
 On `godrej/getinfo/<UniqueCode>`, a Status acknowledgement with string
-`ErrorCode="00"` deletes the in-flight record, including the server's
+`ErrorCode="00"` and the matching `RequestId` deletes the successfully sent in-flight consumption record, including the server's
 "Skip Duplicate" success. Error text and pipe-separated values are ignored.
 Other error codes, malformed replies and missing acknowledgements do not delete
 anything. Registration responses continue to use the existing provisioning parser.
@@ -151,11 +157,11 @@ Retry waits are 10, 20, 40, then 60 seconds indefinitely, including local publis
 failures. Offline/maintenance pauses attempts. Reconnection resets the schedule
 and immediately retries the oldest eligible event after subscriptions are restored.
 
-**Acknowledgement limitation:** the current response has no unique event identifier.
-One in-flight event avoids parallel ambiguity, but cannot distinguish a delayed
-duplicate/retained success for an earlier event from a success for the next one.
-The server should publish non-retained replies and ideally echo a unique event ID
-before this can provide reliable acknowledgement correlation under all conditions.
+The updated stored procedure returns `ErrorCode="HB"` for heartbeat, which never
+deletes consumption. The updated MQTT service forwards optional RequestId to SQL
+and preserves legacy replies when no ID is supplied. See
+[heartbeat and acknowledgement isolation](lcd-heartbeat-acknowledgements.md) for
+the procedure/service rollout and per-record acknowledgement matching.
 
 ## Validation
 

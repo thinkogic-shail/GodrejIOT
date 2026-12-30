@@ -1,5 +1,6 @@
 #include "vending_serial.h"
 #include "config.h"
+#include "storage.h"
 #include "telemetry_settings.h"
 #include "uart_poll_schedule.h"
 #include <atomic>
@@ -57,6 +58,7 @@ static constexpr char RINSE_REQUEST[] = "*1,D,w,1,100,5E\r";
 static bool g_isStatus = MACHINE_STATUS_PROBE;
 static bool g_resultIsStatus = false;
 static bool g_rinseLatched = false;
+static bool g_autoRinseEnabled = false;
 static bool g_hasRinsed = false;
 static uint32_t g_lastRinseAt = 0;
 static String g_rinseAction;
@@ -84,12 +86,14 @@ static void finish(const char* status) {
     g_machineNumber = number;
     const auto action = AutoRinsePolicy::decide(valid, level, number,
         g_pollingEnabled.load(), g_rinseLatched, g_hasRinsed,
-        millis() - g_lastRinseAt);
+        millis() - g_lastRinseAt, g_autoRinseEnabled);
     if (action != AutoRinsePolicy::Action::None) {
       if (action == AutoRinsePolicy::Action::Clear) {
         g_rinseLatched = false;
       } else if (action == AutoRinsePolicy::Action::Paused) {
         g_rinseAction = "maintenance_paused";
+      } else if (action == AutoRinsePolicy::Action::Disabled) {
+        g_rinseAction = "disabled";
       } else if (action == AutoRinsePolicy::Action::AlreadyAttempted) {
         g_rinseAction = "already_attempted";
       } else if (action == AutoRinsePolicy::Action::Cooldown) {
@@ -173,6 +177,9 @@ static void serialTask(void*) {
 namespace VendingSerial {
 bool begin() {
   if (g_ready) return true;
+  // Reuse the saved BLE setting in both profiles; its legacy key/name is kept
+  // for compatibility with the Android app and existing provisioned devices.
+  g_autoRinseEnabled = Storage::lcdAutoRinse();
   Serial.setDebugOutput(false);
   Serial.begin(VENDING_BAUD_RATE);
   if (g_uart->setRxBufferSize(VENDING_RX_BUFFER_SIZE) == 0) return false;

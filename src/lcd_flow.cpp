@@ -1,5 +1,7 @@
 #include "lcd_flow.h"
 #include "lcd_policy.h"
+#include "status_ack_policy.h"
+#include "startup_consumption_test.h"
 #include "storage.h"
 #include "time_sync.h"
 #include "mqtt_manager.h"
@@ -19,12 +21,27 @@ std::atomic<bool> paused{false};
 HardwareSerial uart(1);
 Consumption::LittleFiles files;
 Consumption::Queue queue;
+class StartupMarker : public StartupConsumptionTest::MarkerStore {
+ public:
+  bool open() { return prefs_.begin("lcd_test", false); }
+  bool read(uint64_t& value) override {
+    value = prefs_.isKey("state") ? prefs_.getULong64("state", UINT64_MAX) : 0;
+    return value != UINT64_MAX;
+  }
+  bool write(uint64_t value) override { return prefs_.putULong64("state", value) == sizeof(value); }
+ private:
+  Preferences prefs_;
+};
+StartupMarker startupMarker;
+StartupConsumptionTest::Seeder startupSeeder;
 std::vector<uint64_t> currentBootUnknown;
 bool enabled = false, healthy = false, waiting = false, overflow = false;
 bool rinsing = false, rinseLatched = false, hasRinsed = false;
 bool sent = false, attempted = false, wasConnected = false;
 uint32_t pollMs = 1000, lastPoll = 0, sentAt = 0, retryMs = 10000, lastRinse = 0;
+uint32_t lastStartupTestCheck = 0;
 uint64_t pending = 0, inFlight = 0, boot = 0;
+std::string expectedRequestId;
 String raw;
 
 bool migrateLegacyQueue() {
@@ -164,6 +181,10 @@ void begin() {
     }
     files.service();
   }
+  if (!startupMarker.open() || !startupSeeder.begin(startupMarker, ENABLE_STARTUP_CONSUMPTION_TEST,
+          STARTUP_CONSUMPTION_TEST_BATCH_ID, STARTUP_CONSUMPTION_TEST_COUNT)) {
+    healthy = false; return;
+  }
   uart.setRxBufferSize(1024);
   uart.begin(VENDING_BAUD_RATE, SERIAL_8N1, VENDING_RX_PIN, VENDING_TX_PIN);
   if (xTaskCreatePinnedToCore([](void*) {
@@ -180,6 +201,7 @@ static void tick() {
   if (!enabled || !healthy) return;
   const uint32_t now = millis();
   const time_t epoch = TimeSync::now();
+  if (!startupSeeder.resolveTimestamps(queue, epoch, now)) { healthy = false; return; }
   if (epoch && !currentBootUnknown.empty()) {
     // Bound recovery work per tick so a large offline backlog cannot block
     // main-loop liveness, UART polling or BLE behind the queue mutex.
@@ -194,6 +216,14 @@ static void tick() {
       currentBootUnknown.pop_back();
       files.service();
     }
+  }
+  if (startupSeeder.blocksPublishing()) {
+    if (now - lastStartupTestCheck < 1000) return;
+    lastStartupTestCheck = now;
+    MachineInfo info; Storage::loadMachineInfo(info);
+    String unique; Storage::loadUniqueCode(unique);
+    if (!startupSeeder.run(queue, epoch, info.MachineId, unique.c_str(), now)) { healthy = false; return; }
+    if (startupSeeder.blocksPublishing()) return;
   }
   if (maintenance) { waiting = false; raw = ""; return; }
   if (waiting) {
@@ -219,13 +249,23 @@ static void tick() {
 void publish(bool connected) {
   std::unique_lock<std::recursive_mutex> lock(stateMutex);
   if (!enabled || !healthy) return;
-  if (!connected) { wasConnected = false; sent = false; attempted = false; inFlight = 0; retryMs = 10000; return; }
-  if (!wasConnected) { sent = false; attempted = false; inFlight = 0; retryMs = 10000; wasConnected = true; }
+  if (!connected) {
+    wasConnected = false; sent = false; attempted = false; inFlight = 0;
+    expectedRequestId.clear();
+    retryMs = 10000; return;
+  }
+  if (!wasConnected) {
+    sent = false; attempted = false; inFlight = 0;
+    expectedRequestId.clear();
+    retryMs = 10000; wasConnected = true;
+  }
+  if (startupSeeder.blocksPublishing()) return;
   if (!TimeSync::now()) return;
   if (!sent) inFlight = queue.firstReady();
   if (!inFlight || (attempted && millis() - sentAt < retryMs)) return;
   Consumption::Record event;
   if (!queue.get(inFlight, event)) { healthy = false; return; }
+  const std::string requestId = StatusAckPolicy::consumptionId(event.boot, event.id, event.epoch);
   if (event.payload.empty()) {
     MachineInfo info; if (!Storage::loadMachineInfo(info)) return;
     String unique; if (!Storage::loadUniqueCode(unique)) return;
@@ -239,11 +279,29 @@ void publish(bool connected) {
     payload["StatusDateTime"] = TimeSync::format(event.epoch, "%Y-%m-%d %I:%M:%S %p");
     payload["ButtonNo"] = String(event.button);
     for (const char* key : {"EmployeeCode", "EmployeeName", "CardNo", "FacilityCode", "IssueType"}) payload[key] = "";
+    payload["RequestId"] = requestId.c_str();
     String body; serializeJson(payload, body);
     if (payload.overflowed() || body.length() != measureJson(payload)) { healthy = false; return; }
     event.payload = body.c_str();
     if (!queue.put(event)) { healthy = false; return; }
+  } else {
+    JsonDocument frozen;
+    if (deserializeJson(frozen, event.payload.c_str()) || !frozen.is<JsonObject>()) {
+      healthy = false; return;
+    }
+    if (frozen["RequestId"].isNull() || frozen["RequestId"].as<std::string>().empty()) {
+      // Upgrade previously queued payloads once. Keep their original timestamp
+      // and business data; persist the stable ID before the first resend.
+      frozen["RequestId"] = requestId.c_str();
+      String body; serializeJson(frozen, body);
+      if (frozen.overflowed() || body.length() != measureJson(frozen)) { healthy = false; return; }
+      event.payload = body.c_str();
+      if (!queue.put(event)) { healthy = false; return; }
+    } else if (frozen["RequestId"].as<std::string>() != requestId) {
+      healthy = false; return; // Preserve a conflicting frozen identity for inspection.
+    }
   }
+  expectedRequestId = requestId;
   String topic = "godrej/sendstatus/" + String(event.uniqueCode.c_str());
   String body(event.payload.c_str());
   lock.unlock(); // A slow socket must not hold up the UART worker.
@@ -254,14 +312,25 @@ void publish(bool connected) {
   sent = sent || published;
   sentAt = millis();
 }
+bool heartbeatAllowed() {
+  std::lock_guard<std::recursive_mutex> lock(stateMutex);
+  return StatusAckPolicy::heartbeatAllowed(attempted, inFlight);
+}
 bool acknowledge(const String& json) {
   std::lock_guard<std::recursive_mutex> lock(stateMutex);
-  if (!enabled) return false;
   JsonDocument doc; if (deserializeJson(doc, json)) return false;
   JsonVariantConst ack = doc.is<JsonArray>() ? doc[0].as<JsonVariantConst>() : doc.as<JsonVariantConst>();
-  if (ack["RequestType"].as<String>() != "Status") return false;
-  if (healthy && sent && inFlight && ack["ErrorCode"].as<String>() == "00") {
+  const std::string type = ack["RequestType"].as<std::string>();
+  const std::string code = ack["ErrorCode"].as<std::string>();
+  const std::string message = ack["ErrorMessage"].as<std::string>();
+  // Recognize HB in either profile before it can reach the provisioning parser.
+  if (StatusAckPolicy::classify(type, code, message) == StatusAckPolicy::Acknowledgement::Heartbeat)
+    return true;
+  if (!enabled || type != "Status") return false;
+  if (healthy && StatusAckPolicy::consumptionAcknowledged(sent, inFlight, expectedRequestId,
+          ack["RequestId"].as<std::string>(), type, code, message)) {
     if (!queue.erase(inFlight)) { healthy = false; return true; }
+    expectedRequestId.clear();
     sent = false; attempted = false; inFlight = 0; retryMs = 10000; overflow = false;
   }
   return true;
@@ -276,6 +345,10 @@ String statusJson() {
   doc["awaitingAcknowledgement"] = sent;
   doc["timestampBlockedRecords"] = queue.blocked();
   doc["journalBytes"] = queue.bytes();
+  if (ENABLE_STARTUP_CONSUMPTION_TEST) {
+    doc["startupTestBatch"] = STARTUP_CONSUMPTION_TEST_BATCH_ID;
+    doc["startupTestState"] = startupSeeder.status();
+  }
   doc["autoRinse"] = rinsing; doc["pollIntervalMs"] = pollMs;
   String json; serializeJson(doc, json); return json;
 }

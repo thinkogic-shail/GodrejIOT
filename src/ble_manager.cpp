@@ -233,7 +233,9 @@ static String buildStatusJson() {
     JsonDocument lcd; deserializeJson(lcd, LcdFlow::statusJson());
     telemetry["lcd"] = lcd.as<JsonObject>();
     telemetry["counters"]["enabled"] = false;
-    telemetry["heartbeat"]["enabled"] = false;
+    telemetry["heartbeat"]["enabled"] = true;
+    telemetry["heartbeat"]["intervalMs"] = configuration.MQTTPushInterval;
+    telemetry["heartbeat"]["pausedForConsumption"] = !LcdFlow::heartbeatAllowed();
     telemetry["diagnostics"]["enabled"] = false;
   } else {
     telemetry["diagnostics"]["enabled"] = TelemetrySettings::diagnosticsEnabled.load();

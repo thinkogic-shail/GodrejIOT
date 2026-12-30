@@ -452,7 +452,7 @@ void loop() {
       feedRecoveryWatchdog();
 
       // The heartbeat reports IoT liveness, independently of vending UART.
-      if (!LcdFlow::active() && (!bootHeartbeatSent ||
+      if ((!LcdFlow::active() || LcdFlow::heartbeatAllowed()) && (!bootHeartbeatSent ||
           millis() - g_lastStatusPublishAt >= TelemetrySettings::statusIntervalMs.load())) {
         String hb = buildBootHeartbeatStatusJson();
         bool ok = MqttManager::publishJson(topicSendStatus(uniqueCode), hb);

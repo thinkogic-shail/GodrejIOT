@@ -2,8 +2,10 @@
 
 The production default is now `godrej_lcd`. See [LCD consumption](lcd-consumption.md)
 for `SET_DEVICE_PROFILE`, `SET_LCD_AUTO_RINSE`, `SET_LCD_POLL_INTERVAL`, queue state,
-and LCD-specific behavior. Counter/heartbeat sections below describe
-`godrej_counters`; LCD mode disables those reads/publications.
+and LCD-specific behavior. LCD mode disables counter/status UART reads and counter
+publications. Both profiles send heartbeat at the configured interval; LCD pauses
+heartbeat while consumption delivery awaits acknowledgement. See
+[acknowledgement isolation](lcd-heartbeat-acknowledgements.md).
 
 Removed duplicate aliases GET_SETTINGS and BYE. Use READ_ALL and DISCONNECT.
 SET_NETWORK is unsupported: use SET_MODE and SET_WIFI/SET_SIM.
@@ -14,13 +16,13 @@ GET, READ_ALL, GET_TIME, GET_TIMEZONE, READ_COUNTER_ONCE, MAINTENANCE_ON, REBOOT
 Also supported: GET_LCD_AUTO_RINSE, GET_DEVICE_PROFILE, GET_PENDING_IOT_COUNT.
 GET reads runtime status; READ_ALL reads saved settings.
 
-## Profile, LCD auto-rinse and pending consumption
+## Profile, auto-rinse and pending consumption
 
 | Action | Command |
 | --- | --- |
-| Get LCD auto-rinse | `GET_LCD_AUTO_RINSE` |
-| Enable LCD auto-rinse | `SET_LCD_AUTO_RINSE:1` |
-| Disable LCD auto-rinse | `SET_LCD_AUTO_RINSE:0` |
+| Get auto-rinse (both profiles) | `GET_LCD_AUTO_RINSE` |
+| Enable auto-rinse (both profiles) | `SET_LCD_AUTO_RINSE:1` |
+| Disable auto-rinse (both profiles) | `SET_LCD_AUTO_RINSE:0` |
 | Get device profile | `GET_DEVICE_PROFILE` |
 | Select counters | `SET_DEVICE_PROFILE:godrej_counters` |
 | Select LCD commands | `SET_DEVICE_PROFILE:godrej_lcd` |
@@ -38,9 +40,11 @@ Example auto-rinse response:
 {"lcdAutoRinse":true}
 ```
 
-`lcdAutoRinse` is the saved setting. Reboot after saving to apply it. This switch
-affects only LCD keyword auto-rinse and does not alter the existing counter
-profile's rinse behavior.
+`lcdAutoRinse` is the shared saved auto-rinse setting for both profiles. The legacy
+command and JSON names are retained for Android compatibility. Reboot after saving
+to apply it. LCD mode detects rinse keywords; counters mode detects validated
+machine status level 1/code 24. Disabled means neither profile sends automatic
+rinse commands. Existing latching, cooldown and maintenance protections remain.
 
 Example profile response:
 

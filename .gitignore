@@ -3,6 +3,10 @@
 .pioenvs/
 .piolibdeps/
 
+# Host SQL contract tests
+test/sql_request_id_tests/bin/
+test/sql_request_id_tests/obj/
+
 # VS Code
 .vscode/*
 !.vscode/extensions.json

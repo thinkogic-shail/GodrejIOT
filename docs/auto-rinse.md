@@ -1,5 +1,11 @@
 # Automatic rinse
 
+Auto-rinse in both `godrej_counters` and `godrej_lcd` is controlled by the same
+saved `lcdAutoRinse` setting (`SET_LCD_AUTO_RINSE:0` or `:1`; reboot to apply).
+The legacy LCD command/field name is retained for Android compatibility. When
+disabled, counter diagnostics report `AutoRinseAction: disabled` for a valid
+rinse-required status, and neither profile sends automatic rinse commands.
+
 Reference Android `MachineStatus.java` handles level 1/code 24 ("please rinse")
 by calling `VendingCommands(RINSE, "100")`. `Commands.java` builds the complete
 request `*1,D,w,1,100,5E\r` using XOR plus decimal 90; D,w,1 alone is incomplete.

@@ -27,6 +27,15 @@ static constexpr uint32_t DEFAULT_LCD_POLL_INTERVAL_MS = 1000;
 // Admission limit for the persistent filesystem queue. Lowering it never evicts
 // records already stored; new records are refused while the queue is full.
 static constexpr size_t MAX_CONSUMPTION_RECORDS = 2000;
+// TEMPORARY UAT startup fixture. Creates normal consumption transactions on the
+// configured machine. Disable before using firmware outside this test.
+static constexpr bool ENABLE_STARTUP_CONSUMPTION_TEST = false;
+static constexpr uint32_t STARTUP_CONSUMPTION_TEST_BATCH_ID = 2;
+static constexpr size_t STARTUP_CONSUMPTION_TEST_COUNT = 3;
+static_assert(STARTUP_CONSUMPTION_TEST_BATCH_ID > 0, "Test batch ID must be positive");
+static_assert(STARTUP_CONSUMPTION_TEST_COUNT > 0 && STARTUP_CONSUMPTION_TEST_COUNT <= 14 &&
+              STARTUP_CONSUMPTION_TEST_COUNT <= MAX_CONSUMPTION_RECORDS,
+              "Startup test must contain 1 through 14 beverage records within queue capacity");
 static_assert(MAX_CONSUMPTION_RECORDS > 0 && MAX_CONSUMPTION_RECORDS <= 10000,
               "Consumption queue capacity must be between 1 and 10000");
 static_assert(DEFAULT_LCD_POLL_INTERVAL_MS >= 100 && DEFAULT_LCD_POLL_INTERVAL_MS <= 3600000,
