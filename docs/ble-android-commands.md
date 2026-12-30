@@ -11,7 +11,84 @@ Vending UART is fixed at RX13/TX14 and has no BLE configuration commands.
 
 Commands with no arguments:
 GET, READ_ALL, GET_TIME, GET_TIMEZONE, READ_COUNTER_ONCE, MAINTENANCE_ON, REBOOT, DISCONNECT, RESET.
+Also supported: GET_LCD_AUTO_RINSE, GET_DEVICE_PROFILE, GET_PENDING_IOT_COUNT.
 GET reads runtime status; READ_ALL reads saved settings.
+
+## Profile, LCD auto-rinse and pending consumption
+
+| Action | Command |
+| --- | --- |
+| Get LCD auto-rinse | `GET_LCD_AUTO_RINSE` |
+| Enable LCD auto-rinse | `SET_LCD_AUTO_RINSE:1` |
+| Disable LCD auto-rinse | `SET_LCD_AUTO_RINSE:0` |
+| Get device profile | `GET_DEVICE_PROFILE` |
+| Select counters | `SET_DEVICE_PROFILE:godrej_counters` |
+| Select LCD commands | `SET_DEVICE_PROFILE:godrej_lcd` |
+| Get unacknowledged consumption count | `GET_PENDING_IOT_COUNT` |
+
+Subscribe to TX notifications first. The three getters do not require maintenance
+and do not pause collection, publish, remove records, or change settings. Their
+responses are built on the session-scoped notification worker. Setters require
+`MAINTENANCE_ON`; successful setters return `{"ok":true,"msg":"Saved; reboot to apply"}`.
+Send `REBOOT` to apply. Invalid values or storage errors return `ok:false`.
+
+Example auto-rinse response:
+
+```json
+{"lcdAutoRinse":true}
+```
+
+`lcdAutoRinse` is the saved setting. Reboot after saving to apply it. This switch
+affects only LCD keyword auto-rinse and does not alter the existing counter
+profile's rinse behavior.
+
+Example profile response:
+
+```json
+{"deviceProfile":"godrej_lcd"}
+```
+
+Reboot after saving a profile and read settings again after reconnecting.
+These GET responses return only their value, without `ok`. SET responses retain
+`ok` and `msg` for success/failure handling.
+
+Example count response (illustrative):
+
+```json
+{"readyToPushCount":11}
+```
+
+`readyToPushCount` counts completed/recovered, unacknowledged events. It includes
+an event awaiting acknowledgement but excludes unfinished dispensing. These events
+may still be waiting for connectivity or clock synchronization. Counts are a live
+snapshot. In counters mode or when storage is unhealthy, the response is exactly
+`{"readyToPushCount":null}`; Android should show unavailable rather than zero.
+No `ok`, error message or additional queue fields are included in this response.
+
+### One request for all three controls
+
+Android can use `READ_ALL` instead of sending the three dedicated GET commands.
+It retains existing settings fields and additionally exposes:
+
+```json
+{
+  "deviceProfile": "godrej_lcd",
+  "lcdAutoRinse": true,
+  "lcdPollIntervalMs": 1000,
+  "readyToPushCount": 11
+}
+```
+
+This is a subset of the full response. `readyToPushCount` is a top-level field,
+with the same value as `GET_PENDING_IOT_COUNT`. It is null in counters mode or
+when storage is unhealthy. Profile and auto-rinse report one saved value each;
+Android must reboot after successful configuration writes. There are no active/saved
+pairs, reboot-required flags or detailed `lcd` section in `READ_ALL`. The existing
+`GET` command retains LCD diagnostic information.
+`READ_ALL` requires TX notification setup but no maintenance. It is built on the
+notification worker, preserving the existing session-scoped response fragmentation.
+Use it on screen load/manual refresh, and after saving settings or reconnecting
+following reboot. Continue to use the individual SET commands to make changes.
 
 READ_ALL also includes runtime `diagnosticsEnabled` as a JSON boolean (true/false).
 It reflects DIAGNOSTICS_ON/OFF immediately and is true after every reboot.

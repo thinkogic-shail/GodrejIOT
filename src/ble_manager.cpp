@@ -50,14 +50,17 @@ static std::atomic<bool> g_maintenanceMode{false};
 static constexpr uint16_t INVALID_CONN_HANDLE = 0xFFFF;
 static std::atomic<uint16_t> g_connHandle{INVALID_CONN_HANDLE};
 static std::atomic<uint32_t> g_sessionGeneration{0};
+enum class ReplyKind : uint8_t { Text, Status, Settings, AutoRinse, DeviceProfile, PendingCount };
 static String buildStatusJson();
-static void enqueueNotification(const String& msg, bool buildStatus);
+static String buildSettingsJson();
+static String buildControlJson(ReplyKind kind);
+static void enqueueNotification(const String& msg, ReplyKind kind);
 
 struct PendingNotification {
   String text;
   uint16_t handle;
   uint32_t generation;
-  bool buildStatus;
+  ReplyKind kind;
 };
 static QueueHandle_t g_notificationQueue = nullptr;
 static std::atomic<bool> g_reconnectRestartPending{false};
@@ -75,10 +78,11 @@ static void notificationTask(void*) {
           g_sessionGeneration.load() == message->generation;
     };
     if (!currentSession()) { delete message; continue; }
-    if (message->buildStatus) {
+    if (message->kind != ReplyKind::Text) {
       const uint32_t startedAt = millis();
       Serial.println("BLE GET: worker building response");
-      message->text = buildStatusJson();
+      message->text = message->kind == ReplyKind::Status ? buildStatusJson() :
+          message->kind == ReplyKind::Settings ? buildSettingsJson() : buildControlJson(message->kind);
       Serial.printf("BLE GET: serialized bytes=%u buildMs=%lu stackFree=%u\n",
           static_cast<unsigned>(message->text.length()),
           static_cast<unsigned long>(millis() - startedAt),
@@ -96,7 +100,7 @@ static void notificationTask(void*) {
         if (tx->notify(bytes + offset, length, message->handle)) { sent = true; break; }
         vTaskDelay(pdMS_TO_TICKS(20));
       }
-      if (message->buildStatus && offset == 0) {
+      if (message->kind == ReplyKind::Status && offset == 0) {
         Serial.printf("BLE GET: first notification bytes=%u sent=%s\n",
             static_cast<unsigned>(length), sent ? "true" : "false");
       }
@@ -143,6 +147,28 @@ static void loadMqttOrDefault(String& host, uint16_t& port, String& user, String
     user = MQTT_USER;
     pass = MQTT_PASS;
   }
+}
+
+static String buildControlJson(ReplyKind kind) {
+  JsonDocument reply;
+  const bool lcdActive = LcdFlow::active();
+  if (kind == ReplyKind::DeviceProfile) {
+    reply["deviceProfile"] = Storage::deviceProfile();
+  } else if (kind == ReplyKind::AutoRinse) {
+    reply["lcdAutoRinse"] = Storage::lcdAutoRinse();
+  } else {
+    // Keep the count contract identical for READ_ALL and its dedicated getter.
+    reply["readyToPushCount"] = nullptr;
+    if (lcdActive) {
+      JsonDocument snapshot;
+      const bool valid = !deserializeJson(snapshot, LcdFlow::statusJson());
+      if (valid && snapshot["storageHealthy"].as<bool>())
+        reply["readyToPushCount"] = snapshot["readyRecords"].as<size_t>();
+    }
+  }
+  String json;
+  serializeJson(reply, json);
+  return json;
 }
 
 static String buildStatusJson() {
@@ -258,10 +284,12 @@ static String buildSettingsJson() {
   json += ",\"simPinConfigured\":" + String(pin.length() ? "true" : "false");
   json += ",\"diagnosticsEnabled\":" + String(TelemetrySettings::diagnosticsEnabled.load() ? "true" : "false");
   json += ",\"deviceProfile\":\"" + Storage::deviceProfile() + "\"";
-  json += ",\"activeDeviceProfile\":\"" + String(LcdFlow::active() ? "godrej_lcd" : "godrej_counters") + "\"";
   json += ",\"lcdAutoRinse\":" + String(Storage::lcdAutoRinse() ? "true" : "false");
+  JsonDocument count;
+  deserializeJson(count, buildControlJson(ReplyKind::PendingCount));
+  json += ",\"readyToPushCount\":";
+  json += count["readyToPushCount"].isNull() ? "null" : String(count["readyToPushCount"].as<size_t>());
   json += ",\"lcdPollIntervalMs\":" + String(Storage::lcdPollInterval());
-  if (LcdFlow::active()) json += ",\"lcd\":" + LcdFlow::statusJson();
   const time_t epoch = TimeSync::now();
   json += ",\"timezone\":\"" + TimeSync::timezone() + "\"";
   json += ",\"utcOffsetMinutes\":" + String(TimeSync::offsetMinutes());
@@ -656,6 +684,16 @@ class RxCB : public NimBLECharacteristicCallbacks {
       return;
     }
 
+    if (cmd.equalsIgnoreCase("GET_LCD_AUTO_RINSE") || cmd.equalsIgnoreCase("GET_DEVICE_PROFILE") ||
+        cmd.equalsIgnoreCase("GET_PENDING_IOT_COUNT")) {
+      const ReplyKind kind = cmd.equalsIgnoreCase("GET_LCD_AUTO_RINSE") ? ReplyKind::AutoRinse :
+          cmd.equalsIgnoreCase("GET_DEVICE_PROFILE") ? ReplyKind::DeviceProfile : ReplyKind::PendingCount;
+      // Storage/queue snapshots are built on the notification worker, never the
+      // NimBLE callback; compaction must not block the Bluetooth host thread.
+      enqueueNotification("", kind);
+      return;
+    }
+
     if (cmd.startsWith("SET_DEVICE_PROFILE:") || cmd.startsWith("SET_LCD_AUTO_RINSE:") ||
         cmd.startsWith("SET_LCD_POLL_INTERVAL:")) {
       if (!ensureMaintenanceMode("LCD configuration")) return;
@@ -722,15 +760,12 @@ class RxCB : public NimBLECharacteristicCallbacks {
 
     if (cmd.equalsIgnoreCase("GET")) {
       Serial.println("BLE GET: received; queueing response build");
-      enqueueNotification("", true);
+      enqueueNotification("", ReplyKind::Status);
       return;
     }
 
     if (cmd.equalsIgnoreCase("READ_ALL")) {
-      String settingsJson = buildSettingsJson();
-      Serial.print("BLE TX: ");
-      Serial.println(settingsJson);
-      BLEManager::notifyText(settingsJson);
+      enqueueNotification("", ReplyKind::Settings);
       return;
     }
 
@@ -975,21 +1010,21 @@ bool isMaintenanceMode() {
   return g_maintenanceMode;
 }
 
-static void enqueueNotificationImpl(const String& msg, bool buildStatus) {
+static void enqueueNotificationImpl(const String& msg, ReplyKind kind) {
   if (!g_tx || !g_notificationQueue || !g_bleEnabled.load() ||
       !g_connected.load() || !g_notificationsEnabled.load()) return;
   auto* message = new (std::nothrow) PendingNotification{
-      msg, g_connHandle.load(), g_sessionGeneration.load(), buildStatus};
+      msg, g_connHandle.load(), g_sessionGeneration.load(), kind};
   if (!message || xQueueSend(g_notificationQueue, &message, 0) != pdTRUE) {
     delete message;
-    if (buildStatus) Serial.println("BLE GET: queue failed; disconnecting");
+    if (kind != ReplyKind::Text) Serial.println("BLE GET: queue failed; disconnecting");
     // Force a clean retry if a full response cannot be queued.
     if (g_server && g_connected.load()) g_server->disconnect(g_connHandle.load());
   }
 }
 
 void notifyText(const String& msg) {
-  enqueueNotificationImpl(msg, false);
+  enqueueNotificationImpl(msg, ReplyKind::Text);
 }
 
 void release() {
@@ -1004,6 +1039,6 @@ void release() {
 } // namespace
 
 // Queue status requests without storage, Wi-Fi or JSON work on the NimBLE host task.
-static void enqueueNotification(const String& msg, bool buildStatus) {
-  BLEManager::enqueueNotificationImpl(msg, buildStatus);
+static void enqueueNotification(const String& msg, ReplyKind kind) {
+  BLEManager::enqueueNotificationImpl(msg, kind);
 }

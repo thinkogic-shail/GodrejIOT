@@ -220,6 +220,9 @@ bool Queue::setSuppressed(bool value) {
 size_t Queue::blocked() const {
   return std::count_if(index_.begin(), index_.end(), [](const Entry& e) { return e.flags & UNKNOWN_TIME; });
 }
+size_t Queue::ready() const {
+  return std::count_if(index_.begin(), index_.end(), [](const Entry& e) { return e.flags & READY; });
+}
 uint64_t Queue::firstReady() const {
   auto it = std::find_if(index_.begin(), index_.end(), [](const Entry& e) { return e.flags == READY; });
   return it == index_.end() ? 0 : it->id;

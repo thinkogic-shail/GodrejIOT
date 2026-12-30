@@ -63,11 +63,11 @@ void consumptionSequence() {
   for (int i = 0; i < 6; ++i) {
     auto action = LcdPolicy::transition(true, true, pending != 0, queue.suppressed());
     if (action == LcdPolicy::Action::Start) { assert(queue.create(r)); pending = r.id; }
-    assert(queue.size() == 1 && !queue.firstReady());
+    assert(queue.size() == 1 && !queue.firstReady() && queue.ready() == 0);
   }
   assert(LcdPolicy::transition(false, false, true, false) == LcdPolicy::Action::None);
   assert(LcdPolicy::transition(true, false, true, false) == LcdPolicy::Action::Complete);
-  r.ready = true; assert(queue.put(r)); assert(queue.firstReady() == r.id);
+  r.ready = true; assert(queue.put(r)); assert(queue.firstReady() == r.id && queue.ready() == 1);
   // Frozen bytes survive compaction/restart and delimiter-containing identities.
   r.uniqueCode = "vendor,\"device\"|identity";
   r.payload = "{\"StatusDateTime\":\"2026-12-29 08:34:03 PM\",\"ButtonNo\":\"2\"}";
@@ -95,7 +95,7 @@ void capacityAndCompaction() {
   auto extra = event(); assert(!queue.create(extra) && queue.healthy() && queue.full());
   Consumption::Queue lower;
   assert(lower.begin(files, 1000, 240 * 1024));
-  assert(lower.size() == 2000 && lower.full()); // Lowering configuration cannot evict.
+  assert(lower.size() == 2000 && lower.full() && lower.ready() == 2000); // Lowering configuration cannot evict.
   for (uint64_t id : lower.ids()) {
     Consumption::Record r; assert(lower.get(id, r));
     r.payload = std::string(350, 'x'); assert(lower.put(r));
@@ -183,7 +183,7 @@ void recoveryAndMigration() {
   Consumption::Queue reboot; assert(reboot.begin(f, 2000, 640 * 1024));
   assert(reboot.contains(1)); assert(reboot.put(legacy)); assert(reboot.size() == 1);
   auto unknown = event(12); unknown.epoch = 0; unknown.ready = true;
-  assert(reboot.create(unknown)); assert(reboot.blocked() == 1);
+  assert(reboot.create(unknown)); assert(reboot.blocked() == 1 && reboot.ready() == 1);
   assert(reboot.setSuppressed(true));
   legacy.ready = true; assert(reboot.put(legacy));
   assert(reboot.firstReady() == legacy.id);

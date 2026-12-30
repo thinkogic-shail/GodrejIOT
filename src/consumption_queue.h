@@ -48,6 +48,7 @@ class Queue {
   size_t capacity() const { return capacity_; }
   size_t bytes() const { return bytes_; }
   size_t blocked() const;
+  size_t ready() const;
   uint64_t firstReady() const;
   std::vector<uint64_t> ids() const;
   bool contains(uint64_t id) const;

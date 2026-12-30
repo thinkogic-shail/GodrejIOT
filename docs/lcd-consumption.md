@@ -22,9 +22,10 @@ Select `godrej_counters` to return to counters. Auto-rinse accepts `0` (disabled
 or `1` (enabled). The current test-machine build defaults to enabled. Poll interval is integer milliseconds, 100 through 3600000;
 the default is 1000. All three settings are saved and applied on reboot.
 Disconnecting without reboot keeps the running profile/settings unchanged.
-`READ_ALL` includes saved `deviceProfile`, running `activeDeviceProfile`, saved
-`lcdAutoRinse`, saved `lcdPollIntervalMs`, and a running `lcd` status object.
-Its `autoRinse` and `pollIntervalMs` report active settings. `GET` also includes
+`READ_ALL` includes one saved value for `deviceProfile`, `lcdAutoRinse`, and
+`lcdPollIntervalMs`, plus top-level `readyToPushCount`. Android reboots after saving
+and reads settings after reconnecting; no duplicate active values or reboot flags
+are returned. The detailed `lcd` object is not included in `READ_ALL`. `GET` includes
 LCD queue status and reports counters, heartbeat and diagnostics disabled in LCD mode.
 `READ_COUNTER_ONCE` is rejected in the LCD profile.
 

@@ -270,6 +270,8 @@ String statusJson() {
   std::lock_guard<std::recursive_mutex> lock(stateMutex);
   JsonDocument doc;
   doc["storageHealthy"] = healthy; doc["queuedRecords"] = queue.size();
+  doc["readyRecords"] = queue.ready();
+  doc["processingRecords"] = queue.size() - queue.ready();
   doc["queueFull"] = overflow || queue.full(); doc["capacity"] = MAX_CONSUMPTION_RECORDS;
   doc["awaitingAcknowledgement"] = sent;
   doc["timestampBlockedRecords"] = queue.blocked();
